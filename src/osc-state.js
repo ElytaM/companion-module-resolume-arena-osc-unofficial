@@ -460,7 +460,7 @@ class OscState {
 	// Variable Updates
 	// ──────────────────────────────────────────────────────────────────────────
 
-	updateLayerVariables(layer) {
+	updateLayerVariables(layer, feedbacks) {
 		const ls = this.layers.get(layer)
 		if (!ls) return
 		const clip = ls.clip
@@ -473,7 +473,8 @@ class OscState {
 		// smoothly and reacts immediately to threshold crossings — it was previously
 		// gated by the same once-per-second throttle as the text variables below,
 		// which made the bar appear frozen between integer-second boundaries.
-		this.instance.checkFeedbacks('oscProgressBar')
+		if (feedbacks) feedbacks.add('oscProgressBar')
+		else this.instance.checkFeedbacks('oscProgressBar')
 
 		// Text variables (timecode, seconds, %) only change on integer-second
 		// boundaries, so they + preset_slot feedbacks stay throttled to ~1/sec/layer.
@@ -496,7 +497,8 @@ class OscState {
 		} catch (e) {
 			this.instance.log('warn', `OscState: setVariableValues failed: ${e.message}`)
 		}
-		this.instance.checkFeedbacks('preset_slot')
+		if (feedbacks) feedbacks.add('preset_slot')
+		else this.instance.checkFeedbacks('preset_slot')
 	}
 
 	// ──────────────────────────────────────────────────────────────────────────
@@ -512,10 +514,11 @@ class OscState {
 		this.masterTimer = setInterval(() => {
 			try {
 				const now = Date.now()
+				const feedbacks = new Set()
 				for (const [layer, ls] of this.layers) {
 					if (ls.clip.activeClip <= 0) continue
 
-					this.updateLayerVariables(layer)
+					this.updateLayerVariables(layer, feedbacks)
 
 					// Unconditional resync — corrects prediction drift and handles custom presets
 					// that don't push position via OSC. Fires every RESYNC_INTERVAL_MS ms.
@@ -528,6 +531,7 @@ class OscState {
 						}
 					}
 				}
+				if (feedbacks.size) this.instance.checkFeedbacks(...feedbacks)
 			} catch (e) {
 				this.instance.log('warn', `OscState masterTimer: ${e.message}`)
 			}

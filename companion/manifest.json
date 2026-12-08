@@ -5,7 +5,7 @@
   "name": "Resolume: Arena OSC (Unofficial)",
   "shortname": "arena-osc",
   "description": "Unofficial Resolume Arena OSC module: clip and column slots, encoders, playback feedback, two-machine control, and optional clip thumbnails.",
-  "version": "2.1.9",
+  "version": "2.2.1",
   "license": "MIT",
   "repository": "https://github.com/ElytaM/companion-module-resolume-arena-osc-unofficial",
   "bugs": "https://github.com/ElytaM/companion-module-resolume-arena-osc-unofficial/issues",

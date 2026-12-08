@@ -28,3 +28,13 @@ test('thumbnail client rejects non-success responses', async (t) => {
 		/HTTP 404/,
 	)
 })
+
+test('thumbnail client rejects an oversized declared body without waiting for it', async (t) => {
+	const server = http.createServer((_req, res) => {
+		res.writeHead(200, { 'Content-Length': 6 * 1024 * 1024 })
+		res.flushHeaders()
+	})
+	await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+	t.after(() => { server.closeAllConnections(); server.close() })
+	await assert.rejects(fetchClipThumbnail('127.0.0.1', server.address().port, 1, 1, 500), /exceeds/)
+})

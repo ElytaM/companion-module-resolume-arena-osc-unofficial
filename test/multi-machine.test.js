@@ -4,6 +4,8 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const ArenaOscInstance = require('../src/index')
 const { PNG } = require('pngjs')
+const { prepareThumbnail } = require('../src/thumbnail-image')
+const http = require('node:http')
 
 function bareInstance() {
 	const instance = Object.create(ArenaOscInstance.prototype)
@@ -27,17 +29,37 @@ function bareInstance() {
 	instance._verifyMode = false
 	instance._verifyScanning = false
 	instance._autoVerifyRunning = false
+	instance._thumbnailScope = new AbortController()
+	instance._thumbnailAttempts = new Map()
+	instance._thumbnailRevisions = new Map()
 	return instance
 }
 
-test('verify menu keeps existing tools in place and adds auto verify as slot four', () => {
-	assert.deepEqual(ArenaOscInstance.CONTROL_PAGES[0].map((tool) => tool.id), ['paint', 'action_manager', 'edit_mode', 'delete_mode'])
-	assert.deepEqual(ArenaOscInstance.CONTROL_PAGES[1].map((tool) => tool.id), ['master', 'volume', 'speed_ctrl', 'move'])
-	assert.deepEqual(ArenaOscInstance.CONTROL_PAGES[2].map((tool) => tool.id), ['ping', 'poll_toggle', 'reconnect', 'mass_delete'])
-	assert.deepEqual(ArenaOscInstance.CONTROL_PAGES[3].map((tool) => tool.id), [
-		'verify', 'user_var_1', 'user_var_2', 'auto_verify',
+test('five-position Tools use five balanced pages and keep verification together', () => {
+	const instance = bareInstance()
+	instance.config.control_slot_count = 5
+	assert.deepEqual(instance._controlPages().map((page) => page.map(({ id }) => id)), [
+		['paint', 'action_manager', 'clip_fx', 'edit_mode'],
+		['poll_toggle', 'master', 'volume', 'speed_ctrl'],
+		['verify', 'user_var_1', 'user_var_2', 'auto_verify'],
+		['ping', 'reconnect', 'thumb_toggle'],
+		['move', 'delete_mode', 'mass_delete'],
 	])
-	assert.deepEqual(ArenaOscInstance.CONTROL_PAGES[4].map((tool) => tool.id), ['thumb_toggle'])
+})
+
+test('Tools fit every supported panel without losing actions or wasting pages', () => {
+	const instance = bareInstance()
+	const expected = ArenaOscInstance.CONTROL_TOOLS.map(({ id }) => id).sort()
+	for (let count = 2; count <= 36; count++) {
+		instance.config.control_slot_count = count
+		const pages = instance._controlPages()
+		assert.equal(pages.length, Math.ceil(expected.length / (count - 1)))
+		assert.deepEqual(pages.flat().map(({ id }) => id).sort(), expected)
+		assert.ok(pages.every((page) => page.length <= count - 1))
+		assert.ok(pages.every((page) => page.length >= Math.floor(expected.length / pages.length)))
+		if (count > 2) assert.ok(pages.every(([first]) => !['master', 'volume', 'speed_ctrl'].includes(first.id)))
+		if (count >= 5) assert.ok(pages.some((page) => ['master', 'volume', 'speed_ctrl'].every((id) => page.some((tool) => tool.id === id))))
+	}
 })
 
 test('column selection is not overwritten by clip events from the same Arena burst', () => {
@@ -47,6 +69,16 @@ test('column selection is not overwritten by clip events from the same Arena bur
 	assert.equal(instance._machineSelections[1].type, 'column')
 	assert.deepEqual(instance._machineSelections[1].column, { column: 8 })
 	assert.equal(instance.arenaLastSelectType, 'column')
+})
+
+test('repeated playback feedback cannot replace an explicit clip selection', () => {
+	const instance = bareInstance()
+	instance.handleArenaIncoming('/composition/columns/8/connected', [{ value: 3 }], 1)
+	instance.handleArenaIncoming('/composition/layers/2/clips/9/selected', [{ value: 1 }], 1)
+	instance._machineSelections[1].explicitAt = Date.now() - 30000
+	instance.handleArenaIncoming('/composition/columns/8/connected', [{ value: 3 }], 1)
+	assert.equal(instance._machineSelections[1].type, 'clip')
+	assert.deepEqual(instance._machineSelections[1].clip, { layer: 2, clip: 9 })
 })
 
 test('connected column and group column become assignable selections', () => {
@@ -81,11 +113,12 @@ test('slot trigger routes primary and extra actions to their stored machines', a
 	])
 })
 
-test('Action Manager captures the machine that produced the selection', () => {
+test('Action Manager captures the machine that produced the selection', async () => {
 	const instance = bareInstance()
 	instance._lastSelectedMachine = 2
 	instance._machineSelections[2] = { type: 'column', clip: {}, column: { column: 8 }, groupColumn: {} }
-	assert.deepEqual(instance._captureCurrentSelectionAsAction(), {
+	instance._getColumnLabel = async () => 'Col8'
+	assert.deepEqual(await instance._captureCurrentSelectionAsAction(), {
 		address: '/composition/columns/8/connect',
 		args: [{ type: 'i', value: 1 }],
 		label: 'Col8',
@@ -98,7 +131,7 @@ test('thumbnail renderer returns an exact ARGB buffer for the button size', asyn
 	const png = new PNG({ width: 2, height: 1 })
 	png.data.set([255, 0, 0, 255, 0, 0, 255, 128])
 	const encoded = PNG.sync.write(png).toString('base64')
-	const rendered = Buffer.from(await instance._thumbnailForButton(encoded, 4, 4), 'base64')
+	const rendered = Buffer.from(instance._thumbnailForButton(await prepareThumbnail(encoded), 4, 4), 'base64')
 	assert.equal(rendered.length, 4 * Math.round(4 * 9 / 16) * 4)
 	assert.equal(rendered[0], 255) // alpha first: ARGB
 })
@@ -119,19 +152,25 @@ test('cached thumbnail is reused without another REST request', async () => {
 	assert.equal(instance.presetSlots[2].thumbnailHidden, undefined)
 })
 
-test('forced thumbnail refresh replaces a cached image at the same clip position', async () => {
+test('forced thumbnail refresh replaces a cached image at the same clip position', async (t) => {
 	const instance = bareInstance()
 	instance._thumbnailBuffers = new Map([['1:3:4', 'old-image']])
 	instance._thumbnailRenderCache = new Map([['1:3:4:72x72', 'old-render']])
 	instance._thumbnailLoads = new Map()
 	instance.targetHost = '127.0.0.1'
-	instance.config.restPort = '8080'
-	instance.presetSlots[2] = { type: 'clip', layer: 3, clip: 4, machine: 1 }
+	const server = http.createServer((_req, res) => res.end(JSON.stringify({ id: 44, name: { value: 'Demo' } })))
+	await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+	t.after(() => server.close())
+	instance.config.restPort = server.address().port
+	instance.presetSlots[2] = { type: 'clip', layer: 3, clip: 4, machine: 1, name: 'Demo' }
+	const png = new PNG({ width: 1, height: 1 })
+	png.data.set([150, 0, 0, 255])
+	const encoded = PNG.sync.write(png).toString('base64')
 	let requests = 0
-	instance._fetchClipThumbnail = async () => { requests++; return 'new-image' }
+	instance._fetchClipThumbnail = async () => { requests++; return encoded }
 	assert.equal(await instance._loadSlotThumbnail(2, null, true, true), true)
 	assert.equal(requests, 1)
-	assert.equal(instance._thumbnailBuffers.get('1:3:4'), 'new-image')
+	assert.deepEqual([...instance._thumbnailBuffers.get('1:3:4').data], [150, 0, 0, 255])
 	assert.equal(instance._thumbnailRenderCache.size, 0)
 })
 
@@ -192,7 +231,7 @@ test('thumbnail buffer contains only the positioned 16:9 frame', async () => {
 	const png = new PNG({ width: 16, height: 9 })
 	for (let i = 0; i < png.data.length; i += 4) png.data.set([255, 0, 0, 255], i)
 	const encoded = PNG.sync.write(png).toString('base64')
-	const rendered = Buffer.from(await instance._thumbnailForButton(encoded, 16, 16), 'base64')
+	const rendered = Buffer.from(instance._thumbnailForButton(await prepareThumbnail(encoded), 16, 16), 'base64')
 	assert.equal(rendered.length, 16 * 9 * 4)
 	assert.deepEqual([...rendered.subarray(0, 4)], [255, 255, 0, 0])
 })
@@ -229,13 +268,19 @@ test('thumbnail with an extra action shows one-line name and compact second coor
 	assert.equal(instance._extraActionThumbnailLabel({ address: '/composition/columns/7/connect' }), 'col:7')
 })
 
-test('solid black thumbnails are detected without classifying visible images as empty', () => {
-	const instance = bareInstance()
+test('solid black thumbnails are detected without classifying visible images as empty', async () => {
 	const black = new PNG({ width: 2, height: 2 })
 	for (let i = 0; i < black.data.length; i += 4) black.data.set([0, 0, 0, 255], i)
-	assert.equal(instance._isBlackThumbnail(PNG.sync.write(black).toString('base64')), true)
+	assert.equal((await prepareThumbnail(PNG.sync.write(black).toString('base64'))).black, true)
 	black.data.set([20, 0, 0, 255], 0)
-	assert.equal(instance._isBlackThumbnail(PNG.sync.write(black).toString('base64')), false)
+	assert.equal((await prepareThumbnail(PNG.sync.write(black).toString('base64'))).black, false)
+})
+
+test('a small encoded PNG with a 4096x4096 header is rejected before decoding', async () => {
+	const bytes = PNG.sync.write(new PNG({ width: 1, height: 1 }))
+	bytes.writeUInt32BE(4096, 16)
+	bytes.writeUInt32BE(4096, 20)
+	await assert.rejects(prepareThumbnail(bytes.toString('base64')), /PNG pixel limit/)
 })
 
 test('painting a slot hides its thumbnail immediately', () => {

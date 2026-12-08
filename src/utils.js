@@ -6,14 +6,7 @@ const dns = require('dns')
  * Check if a string is a valid IPv4/IPv6 address
  */
 function isValidIPAddress(str) {
-	// IPv4
-	const ipv4 = /^(\d{1,3}\.){3}\d{1,3}$/
-	if (ipv4.test(str)) {
-		return str.split('.').every((n) => parseInt(n) <= 255)
-	}
-	// IPv6 (simplified check)
-	const ipv6 = /^[\da-fA-F:]+$/
-	return ipv6.test(str) && str.includes(':')
+	return Boolean(require('node:net').isIP(str))
 }
 
 /**
@@ -21,7 +14,14 @@ function isValidIPAddress(str) {
  */
 async function resolveHostname(root, hostname) {
 	return new Promise((resolve, reject) => {
+		let expired = false
+		const timer = setTimeout(() => {
+			expired = true
+			reject(new Error(`DNS lookup timed out for ${hostname}`))
+		}, 3000)
 		dns.lookup(hostname, (err, address) => {
+			clearTimeout(timer)
+			if (expired) return
 			if (err) {
 				reject(new Error(`DNS lookup failed for ${hostname}: ${err.message}`))
 			} else {
@@ -117,154 +117,123 @@ function _shouldFilterFromRelay(address) {
 	return false
 }
 
-function setupOSC(root) {
+function setupOSC(root, config = root.config) {
 	const osc = require('osc')
-	const TcpConnection = require('./tcp-connection')
-	const { onDataHandler } = require('./data-handler')
+	const dgram = require('node:dgram')
+	const { isIP } = require('node:net')
+	const { onOscMessage } = require('./data-handler')
 
-	const config = root.config
-
-	// Close existing client if any
-	if (root.client && root.client.isConnected && root.client.isConnected()) {
-		root.client.closeConnection().catch(() => {})
+	if (config.protocol !== 'udp') {
+		const TcpConnection = require('./tcp-connection')
+		root.client = new TcpConnection(root, root.targetHost, Number(config.targetPort), config.listen, config.protocol === 'tcp-raw')
+		root.setVariableValues({ arena_osc_status_1: 'disabled', arena_osc_status_2: 'disabled' })
+		if (config.listen) void root.client.openConnection().catch(() => {})
+		else root.updateStatus('ok', 'TCP connects when the first OSC command is sent')
+		return
 	}
 
-	if (config.protocol === 'udp') {
-		// UDP port
-		const udpPort = new osc.UDPPort({
-			localAddress: '0.0.0.0',
-			localPort: config.listen ? parseInt(config.feedbackPort) : 0,
-			remoteAddress: root.targetHost,
-			remotePort: parseInt(config.targetPort),
+	const createPort = (machine, host, targetPort, feedbackPort) => {
+		const family = isIP(host) === 6 ? 'udp6' : 'udp4'
+		const address = family === 'udp6' ? '::' : '0.0.0.0'
+		const socket = dgram.createSocket(family)
+		const port = new osc.UDPPort({ metadata: true, remoteAddress: host, remotePort: targetPort })
+		const peer = (value) => {
+			const ip = value.split('%')[0]
+			return isIP(ip) === 6 ? new URL(`http://[${ip}]`).hostname : ip
+		}
+		const expectedPeer = peer(host)
+		const knownPeers = new Map()
+		port.socket = socket
+		const link = { port, host, targetPort, status: 'opening', ready: false, binding: false, lastReply: 0 }
+		root._udpLinks[machine] = link
+		const current = () => !root._destroyed && root._udpLinks[machine] === link
+		link.bind = () => {
+			if (!current() || link.ready || link.binding) return
+			link.binding = true
+			try {
+				socket.bind(config.listen ? Number(feedbackPort) || 0 : 0, address)
+			} catch (err) {
+				port.emit('error', err)
+			}
+		}
+
+		socket.on('error', (err) => port.emit('error', err))
+		port.sendRaw = (encoded, remoteHost = host, remotePort = targetPort) => {
+			if (!current() || !link.ready) return
+			try {
+				socket.send(encoded, remotePort, remoteHost, (err) => {
+					if (!current()) return
+					if (err) port.emit('error', err)
+					else if (!config.listen && link.status === 'network_error') root._setUdpStatus(machine, 'send_only')
+				})
+			} catch (err) { port.emit('error', err) }
+		}
+		port.on('error', (err) => {
+			if (!current()) return
+			if (link.ready && !err.code) {
+				root.log('debug', `Arena ${machine} OSC: ${err.message}`)
+				return
+			}
+			link.binding = false
+			const status = link.ready ? 'network_error' : 'bind_error'
+			if (link.status !== status) root.log('warn', `Arena ${machine} UDP: ${err.message}`)
+			root._setUdpStatus(machine, status)
 		})
-
-		udpPort.on('error', (err) => {
-			root.log('error', `UDP error: ${err.message}`)
-			root.updateStatus('connection_failure')
+		socket.once('listening', () => {
+			if (!current()) return
+			link.ready = true
+			link.binding = false
+			link.startedAt = Date.now()
+			port.emit('open', socket)
+			root._setUdpStatus(machine, config.listen ? 'waiting' : 'send_only')
+			if (config.listen) port.send({ address: '/composition/speed', args: [{ type: 's', value: '?' }] })
+			if (machine === 1) setupRelays(socket)
 		})
-
-		udpPort.on('ready', () => {
-			root.log('info', `UDP OSC port ready`)
-			root.updateStatus('ok')
-		})
-
-		if (config.listen) {
-			udpPort.on('message', (oscMsg, timeTag, info) => {
-				const address = oscMsg.address
-				const args = (oscMsg.args || []).map((v) =>
-					typeof v === 'object' && v !== null && 'type' in v ? v : { type: 's', value: v }
-				)
-
-				root.log('debug', `UDP OSC: ${address} ${args.map((a) => a.value).join(' ')}`)
-
-				// Let the instance handle Arena-specific paths and generic storage
-				let arenaHandled = false
-				if (typeof root.handleArenaIncoming === 'function') {
-					arenaHandled = root.handleArenaIncoming(address, args)
-				} else {
-					root.onDataReceived[address] = args
+		if (config.listen) port.on('message', (message, _, info) => {
+			if (!current()) return
+			if (info?.address) {
+				if (!knownPeers.has(info.address)) {
+					if (knownPeers.size >= 16) knownPeers.clear()
+					knownPeers.set(info.address, peer(info.address) === expectedPeer)
 				}
-
-				// Skip broad checkFeedbacks and latest_received_* for Arena-handled paths:
-				// • handleArenaIncoming already calls targeted checkFeedbacks internally
-				// • Arena pushes /transport/position at 5fps per layer — updating generic
-				//   variables for every position tick wastes CPU and floods variable history
-				if (!arenaHandled) {
-					root.checkAllFeedbacks()
-					const vals = args.map((a) => a.value)
-					root.setVariableValues({
-						latest_received_raw: `${address} ${vals.join(' ')}`,
-						latest_received_path: address,
-						latest_received_args: vals.length ? vals : undefined,
-						latest_received_timestamp: Date.now(),
-						latest_received_client: info ? info.address : undefined,
-						latest_received_port: info ? info.port : undefined,
-					})
-				}
-			})
-		}
-
-		// OSC Relay: attach raw socket listener AFTER udpPort.open()
-		// We hook into the underlying dgram socket to forward bytes verbatim,
-		// so secondary PCs receive exact copies of every incoming UDP packet.
-		// Supports up to 5 relays; disabled ones don't create sockets at all.
-		udpPort.on('ready', () => {
-			const relayDefs = [
-				{ enabled: 'relay_enabled',  host: 'relay_host',  port: 'relay_port',  filter: 'relay_filter_transport',  idx: 0 },
-				{ enabled: 'relay2_enabled', host: 'relay2_host', port: 'relay2_port', filter: 'relay2_filter_transport', idx: 1 },
-				{ enabled: 'relay3_enabled', host: 'relay3_host', port: 'relay3_port', filter: 'relay3_filter_transport', idx: 2 },
-				{ enabled: 'relay4_enabled', host: 'relay4_host', port: 'relay4_port', filter: 'relay4_filter_transport', idx: 3 },
-				{ enabled: 'relay5_enabled', host: 'relay5_host', port: 'relay5_port', filter: 'relay5_filter_transport', idx: 4 },
-			]
-			const dgram = require('dgram')
-			const activeSockets = []
-			for (const rd of relayDefs) {
-				const enabled = !!config[rd.enabled]
-				const host = (config[rd.host] || '').trim()
-				const port = parseInt(config[rd.port]) || 0
-				if (!enabled || !host || !port) continue
-				const sock = dgram.createSocket('udp4')
-				const filterIdx = rd.filter
-				sock.bind(0, () => {
-					root.log('info', `OSC Relay ${rd.idx + 1} active → ${host}:${port}`)
-				})
-				sock.on('error', (err) => {
-					root.log('warn', `Relay ${rd.idx + 1} socket error: ${err.message}`)
-				})
-				root._relaySockets[rd.idx] = sock
-				activeSockets.push({ sock, host, port, filterEnabled: config[filterIdx] !== false })
+				if (knownPeers.get(info.address)) root._noteUdpReply(machine)
 			}
-
-			// Hook raw dgram socket once; fan-out to all active relay sockets
-			if (activeSockets.length > 0 && udpPort.socket) {
-				udpPort.socket.on('message', (rawBuf) => {
-					for (const { sock, host, port, filterEnabled } of activeSockets) {
-						if (filterEnabled) {
-							const addr = _extractOscAddress(rawBuf)
-							if (_shouldFilterFromRelay(addr)) continue
-						}
-						sock.send(rawBuf, 0, rawBuf.length, port, host,
-							(err) => { if (err) root.log('debug', `Relay fwd error: ${err.message}`) })
-					}
-				})
-			}
+			onOscMessage(root, message, machine, info)
 		})
-
-		udpPort.open()
-		root.oscSend = (host, port, path, args) => {
-			udpPort.send({ address: path, args }, host, port)
-		}
-		root.udpPort = udpPort
-
-		// Optional second Arena. It has its own receive socket and destination,
-		// while the original transport remains untouched for backward compatibility.
-		if (config.machine2_enabled && root.targetHost2) {
-			const udpPort2 = new osc.UDPPort({
-				localAddress: '0.0.0.0',
-				localPort: config.listen ? parseInt(config.feedbackPort2) : 0,
-				remoteAddress: root.targetHost2,
-				remotePort: parseInt(config.targetPort2),
-			})
-			udpPort2.on('error', (err) => root.log('error', `Arena 2 UDP error: ${err.message}`))
-			udpPort2.on('ready', () => root.log('info', 'Arena 2 UDP OSC port ready'))
-			if (config.listen) {
-				udpPort2.on('message', (oscMsg, timeTag, info) => {
-					const args = (oscMsg.args || []).map((v) => typeof v === 'object' && v !== null && 'type' in v ? v : { type: 's', value: v })
-					root.handleArenaIncoming(oscMsg.address, args, 2)
-				})
-			}
-			udpPort2.open()
-			root.udpPort2 = udpPort2
-		}
-	} else {
-		// TCP or TCP-raw
-		root.client = new TcpConnection(root, root.targetHost, parseInt(config.targetPort), config.listen)
-		if (config.listen) {
-			root.client.openConnection().catch((err) => {
-				root.log('error', err.message)
-			})
-		}
+		link.bind()
+		return port
 	}
+
+	const setupRelays = (socket) => {
+		const relays = []
+		for (let index = 0; index < 5; index++) {
+			const key = index === 0 ? 'relay' : `relay${index + 1}`
+			const host = config[`${key}_host`]?.trim()
+			const port = Number(config[`${key}_port`])
+			if (!config[`${key}_enabled`] || !host || !port) continue
+			const relay = dgram.createSocket(isIP(host) === 6 ? 'udp6' : 'udp4')
+			relay.on('error', (err) => root.log('warn', `OSC Relay ${index + 1}: ${err.message}`))
+			root._relaySockets[index] = relay
+			relays.push({ relay, port, host, filter: config[`${key}_filter_transport`] !== false })
+		}
+		if (!relays.length) return
+		socket.on('message', (buffer) => {
+			if (root.udpPort?.socket !== socket) return
+			const filtered = _shouldFilterFromRelay(_extractOscAddress(buffer))
+			for (const { relay, port, host, filter } of relays) {
+				if (!filter || !filtered) relay.send(buffer, port, host, (err) => {
+					if (err) root.log('debug', `OSC Relay: ${err.message}`)
+				})
+			}
+		})
+	}
+
+	root.udpPort = createPort(1, root.targetHost, Number(config.targetPort), config.feedbackPort)
+	if (config.machine2_enabled && root.targetHost2) {
+		root.udpPort2 = createPort(2, root.targetHost2, Number(config.targetPort2 || 7000), config.feedbackPort2)
+	}
+	root._publishUdpHealth()
+	root._startUdpHealth(config.listen)
 }
 
 module.exports = { isValidIPAddress, resolveHostname, parseArguments, evaluateComparison, setupOSC }

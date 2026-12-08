@@ -1,6 +1,6 @@
 {
   "name": "arena-osc",
-  "version": "2.1.9",
+  "version": "2.2.1",
   "description": "Unofficial Resolume Arena OSC module for Bitfocus Companion",
   "license": "MIT",
   "type": "commonjs",

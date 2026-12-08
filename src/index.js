@@ -5,8 +5,10 @@ const { InstanceBase, Regex } = require('@companion-module/base')
 const { isValidIPAddress, resolveHostname, parseArguments, evaluateComparison, setupOSC } = require('./utils')
 const { OscState, OSC_DEFAULT_LAYERS, MAX_RANGE } = require('./osc-state')
 const { graphics } = require('companion-module-utils')
-const { PNG } = require('pngjs')
-const { fetchClipThumbnail } = require('./thumbnail-client')
+const { prepareThumbnail, renderThumbnail } = require('./thumbnail-image')
+const { fetchClipThumbnail, fetchClip, fetchColumn, fetchSelectedClip, fetchSelectedLayer } = require('./thumbnail-client')
+const { ClipActionPanel, clipFxEnabled } = require('./clip-actions')
+const { BoundedMap } = require('./bounded-map')
 
 // How long (ms) to wait for a name response after requesting it
 const NAME_QUERY_TIMEOUT = 2000
@@ -19,6 +21,20 @@ const QUICK_ASSIGN_TTL = 3000
 
 // How long to keep non-tracked OSC paths in memory (ms)
 const GENERIC_OSC_CLEANUP_TTL = 5000
+const GENERIC_OSC_FEEDBACK_INTERVAL = 75
+const MAX_CONTROL_SLOTS = 36
+const CLIP_FX_HOLD_MS = 650
+const MAX_AUTOPILOT_LOOPS = 10_000
+const LEVEL_TOOLS = {
+	master: { path: '/composition/video/opacity', reset: 1, nudge: '_nudgeMasterOpacity', scale: 0.5 },
+	volume: { path: '/composition/audio/volume', reset: 1, nudge: '_nudgeAudioVolume', scale: 1 },
+	speed_ctrl: { path: '/composition/speed', reset: 0.25, nudge: '_nudgeSpeed', scale: 0.7 },
+}
+const FX_BADGE_GLYPHS = [
+	['111', '100', '110', '100', '100'], ['101', '101', '010', '101', '101'],
+	['101', '111', '101', '101', '101'], ['111', '101', '101', '101', '111'],
+	['110', '101', '101', '101', '110'], ['111', '100', '110', '100', '111'],
+]
 
 /**
  * Truncate a string to fit within maxVisWidth visual units.
@@ -152,7 +168,7 @@ class ArenaOscInstance extends InstanceBase {
 		this.targetHost = null
 		this.client = null
 		this.udpPort = null
-		this.oscSend = null
+		this._udpLinks = {}
 		this.targetHost2 = null
 		this.udpPort2 = null
 		this._machineSelections = {
@@ -160,12 +176,15 @@ class ArenaOscInstance extends InstanceBase {
 			2: { type: null, clip: {}, column: {}, groupColumn: {}, lastColumnSelectTime: 0 },
 		}
 		this._lastSelectedMachine = 1
+		this._selectionSequence = 0
 		this._thumbnailMode = false
 		this._clearAppearanceMode = false
-		this._thumbnailBuffers = new Map()
-		this._thumbnailBlack = new Map()
-		this._thumbnailRenderCache = new Map()
+		this._thumbnailBuffers = new BoundedMap(16 * 1024 * 1024, (frame) => frame.data.length)
+		this._thumbnailRenderCache = new BoundedMap(8 * 1024 * 1024, (image) => image.length)
+		this._thumbnailScope = new AbortController()
 		this._thumbnailLoads = new Map()
+		this._thumbnailRevisions = new Map()
+		this._thumbnailAttempts = new Map()
 		this.onDataReceived = {}
 		this._onDataReceivedSize = 0
 		this._cleanupTimers = {}
@@ -183,6 +202,10 @@ class ArenaOscInstance extends InstanceBase {
 		// --- Preset slots ---
 		// Map: slotId (number) -> { type:'clip'|'column', layer?, clip?, column?, name }
 		this.presetSlots = {}
+		this._slotAssignments = new Map()
+		this._assignmentErrors = new Map()
+		this._assignmentTimer = null
+		this._assignmentFrame = 0
 
 		// Edit mode
 		this.editMode = false
@@ -221,7 +244,7 @@ class ArenaOscInstance extends InstanceBase {
 		this.arenaSpeed = null
 
 		// Generic float-nudge cache: path → last-known value (0-1)
-		this._floatNudgeValues = {}
+		this._floatNudgeValues = new BoundedMap(512)
 
 		// --- Group column selection ---
 		this.arenaSelectedGroupColumn = { group: null, column: null }
@@ -232,7 +255,7 @@ class ArenaOscInstance extends InstanceBase {
 		this.groupConnectedColumns = new Map()
 
 		// Velocity encoder step tracking: key -> last press timestamp
-		this._velocityLastPress = {}
+		this._velocityLastPress = new BoundedMap(512)
 
 		// Pending float queries: path -> { resolve, timer }
 		this._pendingFloatQueries = {}
@@ -260,6 +283,7 @@ class ArenaOscInstance extends InstanceBase {
 
 		// Ping/jitter samples (ms), most recent last
 		this._pingHistory = []
+		this._pingFailure = null
 
 		// Quick Control Panel: N buttons idle/"bypass" until activated, then cycle
 		// through quick tools (paint / mass-delete / delete-mode / edit-mode / add-action /
@@ -278,11 +302,15 @@ class ArenaOscInstance extends InstanceBase {
 		this._actionMgrBlinkTimer = null
 		this._actionMgrBlinkState = false
 
-		// "Add action" tool: capture up to 3 extra OSC triggers into one preset slot.
+		// "Add action" tool: capture extra OSC triggers into one preset slot.
 		// _addActionArmed = user pressed ACTION MANAGER, waiting for a slot pick.
 		// _addActionReviewSlot = slot currently being reviewed/edited (not null = review mode).
 		this._addActionArmed = false
 		this._addActionReviewSlot = null
+		this._actionReviewPage = 0
+		this._actionRemoval = null
+		this._clipFxArmed = false
+		this._clipActionPanel = new ClipActionPanel(this)
 
 		// Staleness tracking for nudge helpers: path → last-used timestamp
 		this._nudgeLastUsed = {}
@@ -290,7 +318,6 @@ class ArenaOscInstance extends InstanceBase {
 		// Rotary-redirect target while the Control Panel volume/master tool is armed:
 		// null | 'volume' | 'master'. Consumed by the velocity-nudge actions' "menu
 		// active" guard so a shared physical encoder can control whichever the panel wants.
-		this._controlPanelRotaryTarget = null
 
 		// Move mode: pick source slot then destination slot to relocate all actions
 		// _moveMode         — armed
@@ -311,7 +338,9 @@ class ArenaOscInstance extends InstanceBase {
 		this._verifyMode = false
 		this._verifyScanning = false
 		this._verifyResults = {}
+		this._autoVerifyResults = {}
 		this._remapSlot = null
+		this._remapSelectionAfter = 0
 		this._remapOffset = null
 		this._verifyBlinkTimer = null
 		this._verifyBlinkState = false
@@ -337,57 +366,28 @@ class ArenaOscInstance extends InstanceBase {
 		if (this.config._presetSlots && typeof this.config._presetSlots === 'object') {
 			this.presetSlots = this.config._presetSlots
 		}
-		let resolved = false
-
-		if (this.config.host) {
-			if (isValidIPAddress(this.config.host)) {
-				this.targetHost = this.config.host
-				resolved = true
-			} else {
-				await resolveHostname(this, this.config.host)
-					.then((ip) => { this.targetHost = ip; resolved = true })
-					.catch((err) => {
-						this.log('error', `Unable to resolve hostname for ${this.config.host}: ${err.message}`)
-						this.updateStatus('bad_config')
-					})
-			}
-		}
-
-		if (this.targetHost && this.config.targetPort) {
-			await this._resolveMachine2()
-			// Always set up OSC transport, regardless of listen mode
-			// (send-only also needs oscSend to be initialised)
-			setupOSC(this)
-			// Warn when 127.0.0.1 is used with listen=true — queries stay on loopback
-			// so Arena on another machine will never respond, giving the impression of no feedback
-			if (this.config.listen && this.targetHost === '127.0.0.1') {
-				this.log('warn', '[arena-osc] Host is 127.0.0.1 (loopback). Feedback queries will be sent to this PC only. If Resolume Arena is on a different machine, enter its actual network IP in the settings.')
-			}
-			// (Re-)create OscState so it can start querying once the port is ready
-			if (this.oscState) { this.oscState.destroy(); this.oscState = null }
-			this.oscState = new OscState(this)
-			if (this.config.listen) this.oscState.startPeriodicRefresh()
-			this._setupSecondOscState()
-			if (resolved && this.config.listen) this.setupListeners()
-		}
-		if (!this.config.listen) this.updateStatus('ok')
-
 		this.updateActions()
 		this.updateFeedbacks()
 		this.updateVariables()
 		this.updatePresets()
-		this._scheduleThumbnailWarmup()
+		await this._doReconnect()
 		this._syncAutoVerifyTimer()
 	}
 
 	async destroy() {
 		this.log('debug', 'destroy')
+		this._destroyed = true
+		this._clipActionPanel.close()
+		this._slotAssignments.clear()
+		for (const { timer } of this._assignmentErrors.values()) clearTimeout(timer)
+		this._assignmentErrors.clear()
+		clearInterval(this._assignmentTimer)
+		this._assignmentTimer = null
+		clearTimeout(this._presetsUpdateTimer)
 		this._stopEditBlink()
 		this._stopDeleteBlink()
 		this._stopClipBlink()
-		if (this.oscState) { this.oscState.destroy(); this.oscState = null }
-		if (this.oscState2) { this.oscState2.destroy(); this.oscState2 = null }
-		if (this._thumbnailWarmTimer) { clearTimeout(this._thumbnailWarmTimer); this._thumbnailWarmTimer = null }
+		this._resetThumbnails()
 		if (this._autoVerifyTimer) { clearInterval(this._autoVerifyTimer); this._autoVerifyTimer = null }
 		this._autoVerifyRunning = false
 		// Clear quick-assign timers
@@ -421,20 +421,12 @@ class ArenaOscInstance extends InstanceBase {
 		this._stopMoveBlink()
 		this._stopVerifyBlink()
 		// Clear pending name queries
-		for (const q of Object.values(this._pendingNameQueries)) { clearTimeout(q.timer); q.resolve('') }
+		for (const q of Object.values(this._pendingNameQueries)) { clearTimeout(q.timer); q.resolve(null) }
 		this._pendingNameQueries = {}
-		if (this.udpPort) {
-			try { this.udpPort.close() } catch {}
-			this.udpPort = null
-		}
-		if (this.udpPort2) { try { this.udpPort2.close() } catch {} this.udpPort2 = null }
-		for (let _ri = 0; _ri < this._relaySockets.length; _ri++) {
-			if (this._relaySockets[_ri]) { try { this._relaySockets[_ri].close() } catch {} this._relaySockets[_ri] = null }
-		}
-		if (this.client && this.client.isConnected && this.client.isConnected()) {
-			await this.client.closeConnection().catch(() => {})
-			this.client = null
-		}
+		await this._closeOscTransport()
+		await this._reconnecting
+		this._velocityLastPress.clear()
+		this._floatNudgeValues.clear()
 	}
 
 	async configUpdated(config, secrets) {
@@ -444,7 +436,11 @@ class ArenaOscInstance extends InstanceBase {
 		const autoVerifyChanged = prevConfig.auto_verify_enabled !== config.auto_verify_enabled
 
 		if (this.config._presetSlots && typeof this.config._presetSlots === 'object') {
-			this.presetSlots = this.config._presetSlots
+			const previousSlots = this.presetSlots
+			this.presetSlots = Object.fromEntries(Object.entries(this.config._presetSlots).map(([id, slot]) =>
+				[id, JSON.stringify(previousSlots[id]) === JSON.stringify(slot) ? previousSlots[id] : slot]))
+			this._pruneThumbnailCache()
+			if (this._clipActionPanel.session && !this._clipActionPanel.current()) this._clipActionPanel.close()
 		}
 		if (autoVerifyChanged) this._syncAutoVerifyTimer()
 
@@ -462,7 +458,7 @@ class ArenaOscInstance extends InstanceBase {
 		if (!connectionFields.some((k) => prevConfig[k] !== config[k])) {
 			if (thumbnailsChanged) {
 				if (this._thumbnailsEnabled()) this._scheduleThumbnailWarmup()
-				else if (this._thumbnailWarmTimer) { clearTimeout(this._thumbnailWarmTimer); this._thumbnailWarmTimer = null }
+				else this._resetThumbnails()
 				this.checkFeedbacks('preset_slot', 'arena_control_slot')
 			}
 			// Preset count fields changed: regenerate presets without connection reset
@@ -484,81 +480,154 @@ class ArenaOscInstance extends InstanceBase {
 	// Tears down and re-opens the OSC transport using the current config.
 	// Factored out of configUpdated() so [Arena] OSC reconnect (Control Panel
 	// tool) can force a reconnect without needing a config diff to trigger it.
-	async _doReconnect() {
-		// Clear discovered state so reconnect starts fresh
+	_doReconnect() {
+		if (this._destroyed) return Promise.resolve()
+		if (this._reconnecting) {
+			if (this._reconnectingConfig !== this.config) this._pendingReconnect = this.config
+			return this._reconnecting
+		}
+		this._reconnectingConfig = this.config
+		this._reconnecting = (async () => {
+			while (this._reconnectingConfig && !this._destroyed) {
+				await this._reconnectTransport(this._reconnectingConfig)
+				this._reconnectingConfig = this._pendingReconnect
+				this._pendingReconnect = null
+			}
+		})().finally(() => { this._reconnecting = null })
+		return this._reconnecting
+	}
+
+	async _closeOscTransport() {
+		clearInterval(this._udpHealthTimer)
+		this._udpHealthTimer = null
+		this._udpLinks = {}
+		this._secondaryConfigError = false
+		clearTimeout(this._genericOscTimer)
+		this._genericOscTimer = null
+		this._genericOscLatest = null
+		this.oscState?.destroy()
+		this.oscState2?.destroy()
+		this.oscState = this.oscState2 = null
+		const primary = this.udpPort
+		const secondary = this.udpPort2
+		const client = this.client
+		this.udpPort = this.udpPort2 = this.client = null
+		const sockets = [primary?.socket, secondary?.socket, ...this._relaySockets].filter(Boolean)
+		this._relaySockets.fill(null)
+		const closing = sockets.map((socket) => new Promise((resolve) => {
+			try { socket.close(resolve) } catch { resolve() }
+		}))
+		await Promise.all([...closing, client?.closeConnection()])
+	}
+
+	async _reconnectTransport(config) {
+		this._clipActionPanel.close()
+		this._clipFxArmed = false
+		this._pingHistory = []
+		this._pingFailure = null
+		this.setVariableValues({ arena_ping_ms: '', arena_ping_jitter_ms: '' })
+		this.targetHost = this.targetHost2 = null
+		this._resetThumbnails()
+		this._slotAssignments.clear()
+		this._autoVerifyResults = {}
+		this._cancelVerifyMode()
+		this.checkFeedbacks('preset_slot')
 		this.arenaGroups.clear()
 		this.groupConnectedColumns.clear()
-		if (this.udpPort) {
-			try { this.udpPort.close() } catch {}
-			this.udpPort = null
-		}
-		if (this.udpPort2) { try { this.udpPort2.close() } catch {} this.udpPort2 = null }
-		for (let _ri = 0; _ri < this._relaySockets.length; _ri++) {
-			if (this._relaySockets[_ri]) { try { this._relaySockets[_ri].close() } catch {} this._relaySockets[_ri] = null }
-		}
-		// Cancel any in-flight name/float queries so timers don't fire against new connection
-		for (const q of Object.values(this._pendingNameQueries)) { clearTimeout(q.timer); q.resolve('') }
-		this._pendingNameQueries = {}
+		for (const q of Object.values(this._pendingNameQueries)) { clearTimeout(q.timer); q.resolve(null) }
 		for (const q of Object.values(this._pendingFloatQueries)) { clearTimeout(q.timer); q.resolve(null) }
+		this._pendingNameQueries = {}
 		this._pendingFloatQueries = {}
 		for (const t of Object.values(this._fadeTimers)) clearInterval(t)
 		this._fadeTimers = {}
+		this._velocityLastPress.clear()
+		this._floatNudgeValues.clear()
 		this.arenaLayerTransition = {}
 		if (this._autopilotPending?.timer) clearTimeout(this._autopilotPending.timer)
 		this._autopilotPending = null
-		// Clear loop-hold watchers so stale intervals don't keep firing after a
-		// reconnect with different host/port settings
 		for (const w of Object.values(this._loopHoldWatchers)) clearInterval(w.timer)
 		this._loopHoldWatchers = {}
-		// Cancel any pending preset debounce
-		if (this._presetsUpdateTimer) { clearTimeout(this._presetsUpdateTimer); this._presetsUpdateTimer = null }
-		if (this.client && this.client.isConnected && this.client.isConnected()) {
-			await this.client.closeConnection().catch((err) => {
-				this.log('error', `${this.config.protocol} close error: ${err.message}`)
-			})
-			this.client = null
+		clearTimeout(this._presetsUpdateTimer)
+		this._presetsUpdateTimer = null
+		await this._closeOscTransport()
+		if (this._destroyed || this._pendingReconnect) return
+		if (!config.host || !config.targetPort) {
+			this.setVariableValues({ arena_osc_status_1: 'bad_config', arena_osc_status_2: 'disabled' })
+			this.updateStatus('bad_config', 'Set the Arena host and OSC port')
+			return
 		}
-
-		let resolved = false
-
-		if (!this.config.host) { this.updateStatus('bad_config'); this.log('warn', 'No host'); return }
-		if (!this.config.targetPort) { this.updateStatus('bad_config'); this.log('warn', 'No targetPort'); return }
-
-		if (isValidIPAddress(this.config.host)) {
-			this.targetHost = this.config.host
-			resolved = true
-		} else {
-			await resolveHostname(this, this.config.host)
-				.then((ip) => { this.targetHost = ip; resolved = true })
-				.catch((err) => {
-					this.log('error', `Unable to resolve hostname for ${this.config.host}: ${err.message}`)
-					this.updateStatus('bad_config')
-				})
+		this.updateStatus('connecting')
+		const resolve = (host) => isValidIPAddress(host) ? host : resolveHostname(this, host)
+		const [primary, secondary] = await Promise.allSettled([
+			resolve(config.host), config.protocol === 'udp' && config.machine2_enabled && config.host2 ? resolve(config.host2) : null,
+		])
+		if (this._destroyed || this._pendingReconnect) return
+		if (primary.status === 'rejected') {
+			this.setVariableValues({ arena_osc_status_1: 'bad_config', arena_osc_status_2: 'disabled' })
+			this.updateStatus('bad_config', primary.reason.message)
+			return
 		}
+		this.targetHost = primary.value
+		this.targetHost2 = secondary.status === 'fulfilled' ? secondary.value : null
+		this._secondaryConfigError = config.protocol === 'udp' && config.machine2_enabled && !this.targetHost2
+		setupOSC(this, config)
+		this.oscState = new OscState(this)
+		if (config.listen) this.oscState.startPeriodicRefresh()
+		this._setupSecondOscState()
+		this._scheduleThumbnailWarmup()
+	}
 
-		if (resolved) {
-			await this._resolveMachine2()
-			setupOSC(this)
-			if (this.config.listen && this.targetHost === '127.0.0.1') {
-				this.log('warn', '[arena-osc] Host is 127.0.0.1 (loopback). Feedback queries will be sent to this PC only. If Resolume Arena is on a different machine, enter its actual network IP in the settings.')
-			}
-			if (this.oscState) { this.oscState.destroy(); this.oscState = null }
-			this.oscState = new OscState(this)
-			if (this.config.listen) this.oscState.startPeriodicRefresh()
-			this._setupSecondOscState()
-			this.setupListeners()
+	_setUdpStatus(machine, status) {
+		const link = this._udpLinks[machine]
+		if (!link || link.status === status) return
+		link.status = status
+		if (Number(machine) === 1 && this.config.listen && ['bind_error', 'network_error', 'timeout'].includes(status)) {
+			this._pingFailure = 'NO OSC\nREPLY'
+			this._pingHistory = []
+			this.setVariableValues({ arena_ping_ms: 'timeout', arena_ping_jitter_ms: '' })
+			this.checkFeedbacks('arena_ping_status', 'arena_control_slot')
+		}
+		this._publishUdpHealth()
+	}
+
+	_publishUdpHealth() {
+		const primary = this._udpLinks[1]?.status || 'disabled'
+		const secondary = this._udpLinks[2]?.status || (this._secondaryConfigError ? 'bad_config' : 'disabled')
+		this.setVariableValues({ arena_osc_status_1: primary, arena_osc_status_2: secondary })
+		const failed = ['bind_error', 'network_error', 'timeout', 'bad_config']
+		if (failed.includes(primary) || failed.includes(secondary)) {
+			this.updateStatus('connection_failure', `Arena 1: ${primary}; Arena 2: ${secondary}`)
+		} else if (['opening', 'waiting'].includes(primary) || ['opening', 'waiting'].includes(secondary)) {
+			this.updateStatus('connecting', `Arena 1: ${primary}; Arena 2: ${secondary}`)
+		} else if (primary === 'send_only') this.updateStatus('ok', 'UDP send only; Arena feedback is disabled')
+		else this.updateStatus('ok')
+	}
+
+	_noteUdpReply(machine) {
+		const link = this._udpLinks[machine]
+		if (!link) return
+		link.lastReply = Date.now()
+		this._setUdpStatus(machine, 'ok')
+		if (machine === 1 && this._pingFailure === 'NO OSC\nREPLY') {
+			this._pingFailure = null
+			this.setVariableValues({ arena_ping_ms: '', arena_ping_jitter_ms: '' })
+			this.checkFeedbacks('arena_ping_status', 'arena_control_slot')
 		}
 	}
 
-	async _resolveMachine2() {
-		this.targetHost2 = null
-		if (!this.config.machine2_enabled || !this.config.host2) return
-		try {
-			this.targetHost2 = isValidIPAddress(this.config.host2)
-				? this.config.host2
-				: await resolveHostname(this, this.config.host2)
-		} catch (err) {
-			this.log('error', `Unable to resolve Arena 2 hostname ${this.config.host2}: ${err.message}`)
+	_startUdpHealth(listen) {
+		this._udpHealthTimer = setInterval(() => this._checkUdpHealth(listen), 5000)
+		this._udpHealthTimer.unref?.()
+	}
+
+	_checkUdpHealth(listen, now = Date.now()) {
+		for (const [machine, link] of Object.entries(this._udpLinks)) {
+			if (!link.ready) { link.bind(); continue }
+			if (!listen || now - link.lastReply < 5000) continue
+			if (now - (link.lastReply || link.startedAt) >= 12000 && link.status !== 'network_error') {
+				this._setUdpStatus(machine, 'timeout')
+			}
+			link.port.send({ address: '/composition/speed', args: [{ type: 's', value: '?' }] })
 		}
 	}
 
@@ -580,33 +649,59 @@ class ArenaOscInstance extends InstanceBase {
 		if (this.config.listen) this.oscState2.startPeriodicRefresh()
 	}
 
-	_scheduleThumbnailWarmup() {
-		if (this._thumbnailWarmTimer) clearTimeout(this._thumbnailWarmTimer)
-		if (!this._thumbnailsEnabled()) return
-		this._thumbnailWarmTimer = setTimeout(async () => {
-			this._thumbnailWarmTimer = null
-			const unique = new Map()
-			for (const slot of Object.values(this.presetSlots)) {
-				const key = this._thumbnailKey(slot)
-				if (key && !slot.thumbnailHidden && !unique.has(key)) unique.set(key, slot)
-			}
-			// Bound automatic REST work: one request at a time, at most 24 unique clips.
-			for (const slot of [...unique.values()].slice(0, 24)) {
-				await this._loadSlotThumbnail(null, slot, false)
-				await new Promise((resolve) => setTimeout(resolve, 100))
-			}
-		}, 1000)
+	_restConnection(machine = 1) {
+		const host = machine === 2 ? this.targetHost2 : this.targetHost
+		const port = machine === 2 ? this.config.restPort2 : this.config.restPort
+		return { host, port: port || 8080 }
 	}
 
-	async setupListeners() {
-		this.log('info', 'Resetting Listeners..')
-		if (this.config.listen) {
-			if (this.config.protocol && this.client && !this.client.isConnected()) {
-				await this.client.openConnection().catch((err) => this.log('error', err.message))
-			}
-		} else {
-			this.updateStatus('ok')
+	_resetThumbnails() {
+		clearTimeout(this._thumbnailWarmTimer)
+		this._thumbnailWarmTimer = null
+		this._thumbnailScope.abort()
+		this._thumbnailScope = new AbortController()
+		this._thumbnailLoads.clear()
+		this._thumbnailBuffers.clear()
+		this._thumbnailRenderCache.clear()
+		this._thumbnailRevisions.clear()
+		this._thumbnailAttempts.clear()
+	}
+
+	_pruneThumbnailCache() {
+		const visible = new Set(Object.values(this.presetSlots).filter((slot) => !slot.thumbnailHidden).map((slot) => this._thumbnailKey(slot)))
+		for (const key of this._thumbnailAttempts.keys()) {
+			if (visible.has(key)) continue
+			this._thumbnailAttempts.delete(key)
+			this._discardThumbnail(key)
 		}
+	}
+
+	_scheduleThumbnailWarmup(delay = 1000) {
+		clearTimeout(this._thumbnailWarmTimer)
+		if (!this._thumbnailsEnabled() || this._destroyed || this._thumbnailWarming) return
+		this._thumbnailWarmTimer = setTimeout(async () => {
+			this._thumbnailWarmTimer = null
+			this._thumbnailWarming = true
+			let wait = 5000
+			try {
+				let next
+				let nextTime = Infinity
+				for (const slot of Object.values(this.presetSlots)) {
+					const key = this._thumbnailKey(slot)
+					if (!key || slot.thumbnailHidden) continue
+					const due = this._thumbnailAttempts.get(key) || 0
+					if (due < nextTime) { next = slot; nextTime = due }
+				}
+				if (next && nextTime <= Date.now()) {
+					wait = 150
+					await this._loadSlotThumbnail(null, next, false, false, true)
+				} else wait = Math.max(150, Math.min(wait, nextTime - Date.now()))
+			} finally {
+				this._thumbnailWarming = false
+				this._scheduleThumbnailWarmup(wait)
+			}
+		}, delay)
+		this._thumbnailWarmTimer.unref?.()
 	}
 
 	// ---------------------------------------------------------------------------
@@ -632,13 +727,13 @@ class ArenaOscInstance extends InstanceBase {
 				type: 'textinput', id: 'feedbackPort', label: 'Feedback Port', width: 4, regex: Regex.PORT, default: '7001',
 				isVisibleExpression: "$(options:listen) === true && $(options:protocol) === 'udp'",
 			},
-			{ type: 'textinput', id: 'restPort', label: 'REST thumbnail port', width: 4, regex: Regex.PORT, default: '8080' },
+			{ type: 'textinput', id: 'restPort', label: 'Arena REST port', width: 4, regex: Regex.PORT, default: '8080' },
 			{ type: 'checkbox', id: 'thumbnails_enabled', label: 'Enable thumbnails by default', width: 8, default: true },
 			{ type: 'checkbox', id: 'machine2_enabled', label: 'Enable Arena 2 (UDP)', width: 12, default: false },
 			{ type: 'textinput', id: 'host2', label: 'Arena 2 IP or Hostname', width: 4, regex: Regex.HOSTNAME, default: '', isVisibleExpression: '$(options:machine2_enabled) === true' },
 			{ type: 'textinput', id: 'targetPort2', label: 'Arena 2 Target Port', width: 3, regex: Regex.PORT, default: '7000', isVisibleExpression: '$(options:machine2_enabled) === true' },
 			{ type: 'textinput', id: 'feedbackPort2', label: 'Arena 2 Feedback Port', width: 3, regex: Regex.PORT, default: '7002', isVisibleExpression: '$(options:machine2_enabled) === true && $(options:listen) === true' },
-			{ type: 'textinput', id: 'restPort2', label: 'Arena 2 REST thumbnail port', width: 2, regex: Regex.PORT, default: '8080', isVisibleExpression: '$(options:machine2_enabled) === true' },
+			{ type: 'textinput', id: 'restPort2', label: 'Arena 2 REST port', width: 2, regex: Regex.PORT, default: '8080', isVisibleExpression: '$(options:machine2_enabled) === true' },
 
 			// ── OSC Relay / Passthrough ───────────────────────────────────────────
 			{
@@ -788,21 +883,16 @@ class ArenaOscInstance extends InstanceBase {
 			// ── Quick Control Panel ────────────────────────────────────────────────────
 			{
 				type: 'static-text', id: 'control_panel_header', label: 'Quick Control Panel',
-				value: 'Drag "Control Panel — Activate" and "Control Panel — Slot N" presets onto buttons to use the quick tool palette.',
+				value: 'Drag “Control Panel — Activate” (TOOLS) and the numbered “Control Panel — Slot” presets to your bottom row. Use 2 slots on a small layout or 5 slots for MASTER, VOL and SPEED on one page. Encoder 1 changes pages.',
 				width: 12,
 			},
-			{ type: 'number', id: 'control_slot_count', label: 'Number of control slots', width: 4, default: 4, min: 2, max: 8 },
+			{ type: 'number', id: 'control_slot_count', label: 'Number of control slots', width: 4, default: 4, min: 2, max: MAX_CONTROL_SLOTS },
 
 			// User variable buttons (Tab 4 of the Quick Control Panel)
 			{ type: 'textinput', id: 'user_var_1_name', label: 'User var 1 label', width: 4, default: 'v=1' },
 			{ type: 'textinput', id: 'user_var_2_name', label: 'User var 2 label', width: 4, default: 'v=2' },
 
 
-			{
-				type: 'static-text', id: 'dev_info', label: '',
-				value: 'tg: <strong>roma_srp</strong>&ensp;|&ensp;Support development: <code>2202205300179097</code>',
-				width: 12,
-			},
 		]
 	}
 
@@ -811,36 +901,43 @@ class ArenaOscInstance extends InstanceBase {
 	// ---------------------------------------------------------------------------
 
 	async _sendOSC(path, args, machine = 1) {
-		const argsJson = JSON.stringify(args)
-		const argsStr = args.map((a) => (a.value !== undefined ? a.value : '')).join(' ')
-		this.log('debug', `OSC M${machine} [${this.config.protocol}] -> ${path} ${argsStr}`)
-		if (machine === 2) {
-			if (!this.config.machine2_enabled || !this.oscSend || !this.targetHost2) return
-			this.oscSend(this.targetHost2, this.config.targetPort2, path, args)
-			return
+		const client = machine === 1 ? this.client : null
+		const link = this._udpLinks[machine]
+		if (!client && !link?.ready) return
+		const values = args.map((arg) => arg.value)
+		if (machine === 1) {
+			this.setVariableValues({
+				latest_sent_raw: args.length ? `${path} ${values.join(' ')}` : path,
+				latest_sent_path: path,
+				latest_sent_args: args.length ? values : undefined,
+				latest_sent_timestamp: Date.now(),
+			})
 		}
+		if (client) {
+			await client.sendCommand(path, args).catch((err) => this.log('debug', `OSC TCP send: ${err.message}`))
+		} else link.port.send({ address: path, args })
+	}
 
-		if (this.config.protocol === 'udp') {
+	_queueGenericOscFeedback(address, args, info) {
+		this._genericOscLatest = { address, args, info }
+		if (this._genericOscTimer) return
+		this._genericOscTimer = setTimeout(() => {
+			this._genericOscTimer = null
+			const latest = this._genericOscLatest
+			this._genericOscLatest = null
+			if (this._destroyed || !latest) return
+			const values = latest.args.map((arg) => arg.value)
 			this.setVariableValues({
-				latest_sent_raw: `${path} ${argsStr}`,
-				latest_sent_path: path,
-				latest_sent_args: args.length > 0 ? args.map((a) => a.value) : undefined,
-				latest_sent_timestamp: Date.now(),
+				latest_received_raw: values.length ? `${latest.address} ${values.join(' ')}` : latest.address,
+				latest_received_path: latest.address,
+				latest_received_args: values.length ? values : undefined,
+				latest_received_timestamp: Date.now(),
+				latest_received_client: latest.info?.address,
+				latest_received_port: latest.info?.port,
 			})
-			if (this.oscSend) this.oscSend(this.targetHost, this.config.targetPort, path, args)
-		} else {
-			if (!this.client) return
-			// Also update sent variables for TCP
-			this.setVariableValues({
-				latest_sent_raw: `${path} ${argsStr}`,
-				latest_sent_path: path,
-				latest_sent_args: args.length > 0 ? args.map((a) => a.value) : undefined,
-				latest_sent_timestamp: Date.now(),
-			})
-			await this.client.sendCommand(path, args).catch((err) => {
-				this.log('error', `Failed to send command: ${err.message}`)
-			})
-		}
+			this.checkAllFeedbacks()
+		}, GENERIC_OSC_FEEDBACK_INTERVAL)
+		this._genericOscTimer.unref?.()
 	}
 
 	// ---------------------------------------------------------------------------
@@ -885,57 +982,77 @@ class ArenaOscInstance extends InstanceBase {
 	// lazily by _paintPalette(). Widen PAINT_WHEEL_STEPS for more hues.
 	static PAINT_WHEEL_STEPS = 24
 
-	// Three fixed tabs — each tab is displayed on one page.
-	// Slot count determines how many tools are visible (count-1 visible + "Next"):
-	//   4-slot panel → 3 tools visible per tab
-	//   5-slot panel → all 4 tools visible per tab
-	// Rotate left/right scrolls between tabs when no param is armed.
-	static CONTROL_PAGES = [
-		// Tab 1 — Modes
-		[
-			{ id: 'paint',          label: 'PAINT' },
-			{ id: 'action_manager', label: 'ACT\nMGR' },
-			{ id: 'edit_mode',      label: 'EDIT\nMODE' },
-			{ id: 'delete_mode',    label: 'DEL\nMODE' },
-		],
-		// Tab 2 — Parameters
-		[
-			{ id: 'master',     label: 'MASTER\nMENU' },
-			{ id: 'volume',     label: 'VOL\nMENU' },
-			{ id: 'speed_ctrl', label: 'SPEED\nMENU' },
-			{ id: 'move',       label: 'MOVE\nSLOT' },
-		],
-		// Tab 3 — Utilities
-		[
-			{ id: 'ping',        label: 'PING' },
-			{ id: 'poll_toggle', label: 'POLL\nTOGGLE' },
-			{ id: 'reconnect',   label: 'OSC\nRECONNECT' },
-			{ id: 'mass_delete', label: 'DEL\nALL' },
-		],
-		// Tab 4 — Verify / Repair + User Vars
-		[
-			{ id: 'verify',     label: 'VERIFY\nSLOTS' },
-			{ id: 'user_var_1', label: 'VAR 1' },
-			{ id: 'user_var_2', label: 'VAR 2' },
-			{ id: 'auto_verify', label: 'AUTO VERIFY\nOFF' },
-		],
-		[
-			{ id: 'thumb_toggle', label: 'THUMB\nON/OFF' },
-		],
+	static CONTROL_TOOLS = [
+		{ id: 'paint',          label: 'PAINT' },
+		{ id: 'action_manager', label: 'ACT\nMGR' },
+		{ id: 'clip_fx',        label: 'CLIPFX\nSETUP' },
+		{ id: 'edit_mode',      label: 'EDIT\nMODE' },
+		{ id: 'poll_toggle',    label: 'POLL\nTOGGLE' },
+		{ id: 'master',         label: 'MASTER\nMENU' },
+		{ id: 'volume',         label: 'VOL\nMENU' },
+		{ id: 'speed_ctrl',     label: 'SPEED' },
+		{ id: 'verify',         label: 'VERIFY\nSLOTS' },
+		{ id: 'user_var_1',     label: 'VAR 1' },
+		{ id: 'user_var_2',     label: 'VAR 2' },
+		{ id: 'auto_verify',    label: 'AUTO VERIFY\nOFF' },
+		{ id: 'ping',           label: 'PING' },
+		{ id: 'reconnect',      label: 'OSC\nRECONNECT' },
+		{ id: 'thumb_toggle',   label: 'THUMB\nON/OFF' },
+		{ id: 'move',           label: 'MOVE\nSLOT' },
+		{ id: 'delete_mode',    label: 'DEL\nMODE' },
+		{ id: 'mass_delete',    label: 'DEL\nALL' },
 	]
 
 	_controlSlotCount() {
-		return Math.max(2, Math.min(8, parseInt(this.config.control_slot_count ?? 4) || 4))
+		return Math.max(2, Math.min(MAX_CONTROL_SLOTS, parseInt(this.config.control_slot_count ?? 4) || 4))
 	}
 
-	// Returns the tool assigned to a 1-based slot on the current tab-page, or null.
-	// Last slot is always "Next ▶".
+	_controlPages() {
+		const capacity = this._controlSlotCount() - 1
+		const tools = [...ArenaOscInstance.CONTROL_TOOLS]
+		if (capacity === 3) {
+			// With four buttons, keep MASTER and VOL together before the SPEED page.
+			const pollIndex = tools.findIndex((tool) => tool.id === 'poll_toggle')
+			const [poll] = tools.splice(pollIndex, 1)
+			tools.splice(pollIndex + 2, 0, poll)
+		}
+		const pageCount = Math.ceil(tools.length / capacity)
+		return Array.from({ length: pageCount }, (_, index) => {
+			const size = Math.ceil(tools.length / (pageCount - index))
+			const levelStart = tools.findIndex((tool) => LEVEL_TOOLS[tool.id])
+			if (capacity >= 4 && levelStart > 0 && levelStart < size && levelStart + 3 > size) {
+				// Fill the remaining positions with ordinary tools so the three levels stay together.
+				const fillers = tools.splice(levelStart + 3, size - levelStart)
+				tools.splice(levelStart, 0, ...fillers)
+			}
+			// Encoder 1 always navigates. Give its button the first available non-level tool.
+			const first = capacity > 1 ? tools.findIndex((tool) => !LEVEL_TOOLS[tool.id]) : 0
+			return first > 0 ? [...tools.splice(first, 1), ...tools.splice(0, size - 1)] : tools.splice(0, size)
+		})
+	}
+
+	_currentControlPage() {
+		const pages = this._controlPages()
+		return pages[this._controlPanelPage % pages.length]
+	}
+
 	_controlToolForSlot(slot) {
-		const count = this._controlSlotCount()
-		if (slot >= count) return null // last slot = Next ▶
-		const pages = ArenaOscInstance.CONTROL_PAGES
-		const page = pages[this._controlPanelPage % pages.length]
-		return page[slot - 1] ?? null
+		return this._currentControlPage()[slot - 1] ?? null
+	}
+
+	_actionReviewLayout(count) {
+		const slot = this.presetSlots[this._addActionReviewSlot]
+		const extras = slot?.extraActions || []
+		const pageSize = count - 1
+		const pages = Math.ceil((extras.length + 2) / pageSize)
+		this._actionReviewPage = Math.min(this._actionReviewPage, pages - 1)
+		return { slot, extras, pages, start: this._actionReviewPage * pageSize }
+	}
+
+	_rotateActionReview(direction, count) {
+		const { pages } = this._actionReviewLayout(count)
+		this._actionReviewPage = (this._actionReviewPage + pages + direction) % pages
+		this.checkFeedbacks('arena_control_slot')
 	}
 
 	// HSV → RGB (h: 0-360, s/v: 0-1) → [r,g,b] 0-255
@@ -979,6 +1096,11 @@ class ArenaOscInstance extends InstanceBase {
 	}
 
 	async _runControlTool(tool) {
+		const level = LEVEL_TOOLS[tool.id]
+		if (level) {
+			this._smoothFadeTo(level.path, level.reset)
+			return
+		}
 		switch (tool.id) {
 			case 'paint': {
 				if (this._moveMode) this._cancelMoveMode()
@@ -995,6 +1117,8 @@ class ArenaOscInstance extends InstanceBase {
 				if (this._massDeleteArmed) {
 					const n = Object.keys(this.presetSlots).length
 					this.presetSlots = {}
+					this._slotAssignments.clear()
+					this._autoVerifyResults = {}
 					this._savePresetSlots()
 					this._massDeleteArmed = false
 					if (this._massDeleteArmTimer) { clearTimeout(this._massDeleteArmTimer); this._massDeleteArmTimer = null }
@@ -1013,6 +1137,7 @@ class ArenaOscInstance extends InstanceBase {
 				break
 			}
 			case 'delete_mode': {
+				this._exitClipFx()
 				if (this._moveMode) this._cancelMoveMode()
 				if (this._verifyMode || this._verifyScanning) this._cancelVerifyMode()
 				this.deleteMode = !this.deleteMode
@@ -1045,15 +1170,20 @@ class ArenaOscInstance extends InstanceBase {
 					: '[action-mgr] Disarmed')
 				break
 			}
-			case 'speed_ctrl': {
-				if (this._controlPanelRotaryTarget === 'speed') {
-					this._controlPanelRotaryTarget = null
-				} else {
-					this._controlPanelRotaryTarget = 'speed'
-					this._smoothFadeTo('/composition/speed', 0.25)
-					this.log('info', '[control-panel] Speed menu armed — fading to default (0.25)')
+			case 'clip_fx': {
+				if (this._clipFxArmed) this._clipFxArmed = false
+				else {
+					this.editMode = false
+					this.deleteMode = false
+					this._stopEditBlink()
+					this._stopDeleteBlink()
+					this.setVariableValues({ arena_edit_mode: '0', arena_delete_mode: '0' })
+					this.checkFeedbacks('preset_slot_edit', 'preset_slot_delete')
+					this._setToolsPanel(false, false)
+					this._controlPanelActive = true
+					this._clipFxArmed = true
+					this._syncControlPanelVars()
 				}
-				this._syncControlPanelVars()
 				this.checkFeedbacks('arena_control_slot')
 				break
 			}
@@ -1068,30 +1198,6 @@ class ArenaOscInstance extends InstanceBase {
 					this._startMoveBlink()
 					this.log('info', '[move] Armed — press a filled slot to pick source')
 				}
-				break
-			}
-			case 'volume': {
-				if (this._controlPanelRotaryTarget === 'volume') {
-					this._controlPanelRotaryTarget = null
-				} else {
-					this._controlPanelRotaryTarget = 'volume'
-					this._smoothFadeTo('/composition/audio/volume', 1.0)
-					this.log('info', '[control-panel] Volume menu armed — fading to 100%')
-				}
-				this._syncControlPanelVars()
-				this.checkFeedbacks('arena_control_slot')
-				break
-			}
-			case 'master': {
-				if (this._controlPanelRotaryTarget === 'master') {
-					this._controlPanelRotaryTarget = null
-				} else {
-					this._controlPanelRotaryTarget = 'master'
-					this._smoothFadeTo('/composition/video/opacity', 1.0)
-					this.log('info', '[control-panel] Master menu armed — fading to 100%')
-				}
-				this._syncControlPanelVars()
-				this.checkFeedbacks('arena_control_slot')
 				break
 			}
 			case 'ping': {
@@ -1112,11 +1218,13 @@ class ArenaOscInstance extends InstanceBase {
 				this.config.thumbnails_enabled = next
 				this.saveConfig({ ...this.config })
 				if (next) this._scheduleThumbnailWarmup()
+				else this._resetThumbnails()
 				this.checkFeedbacks('preset_slot', 'arena_control_slot')
 				this.log('info', `[control-panel] Thumbnails ${next ? 'enabled' : 'disabled'}`)
 				break
 			}
 			case 'edit_mode': {
+				this._exitClipFx()
 				if (this._moveMode) this._cancelMoveMode()
 				if (this._verifyMode || this._verifyScanning) this._cancelVerifyMode()
 				this.editMode = !this.editMode
@@ -1181,45 +1289,40 @@ class ArenaOscInstance extends InstanceBase {
 
 	async _doPing() {
 		const t0 = Date.now()
-		const val = await this._queryFloat('/composition/speed')
+		const val = this.config.listen ? await this._queryFloat('/composition/speed') : null
 		const rtt = Date.now() - t0
 		if (val === null) {
+			this._pingFailure = this.config.listen ? 'NO OSC\nREPLY' : 'ENABLE\nFEEDBACK'
 			this.setVariableValues({ arena_ping_ms: 'timeout', arena_ping_jitter_ms: '—' })
-			this.checkFeedbacks('arena_ping_status')
+			this.checkFeedbacks('arena_ping_status', 'arena_control_slot')
 			this.log('warn', '[ping] No response from Arena (timeout)')
 			return
 		}
+		this._pingFailure = null
 		this._pingHistory.push(rtt)
 		if (this._pingHistory.length > 10) this._pingHistory.shift()
 		const avg = this._pingHistory.reduce((a, b) => a + b, 0) / this._pingHistory.length
 		const variance = this._pingHistory.reduce((a, b) => a + (b - avg) ** 2, 0) / this._pingHistory.length
 		const jitter = Math.sqrt(variance)
 		this.setVariableValues({ arena_ping_ms: rtt.toString(), arena_ping_jitter_ms: jitter.toFixed(1) })
-		this.checkFeedbacks('arena_ping_status')
+		this.checkFeedbacks('arena_ping_status', 'arena_control_slot')
 		this.log('info', `[ping] ${rtt}ms (jitter ${jitter.toFixed(1)}ms)`)
 	}
 
 	// Builds a one-shot "connect" trigger from the currently-selected Arena
 	// clip/column/group-column, for the "add_action" Control Panel tool.
-	_captureCurrentSelectionAsAction() {
+	async _captureCurrentSelectionAsAction() {
 		const machine = this._lastSelectedMachine || 1
-		const selection = this._machineSelections[machine]
-		if (selection.type === 'clip') {
-			const { layer, clip } = selection.clip
-			if (layer == null || clip == null) return null
-			return { address: `/composition/layers/${layer}/clips/${clip}/connect`, args: [{ type: 'i', value: 1 }], label: `L${layer}C${clip}`, machine }
-		}
-		if (selection.type === 'column') {
-			const { column } = selection.column
-			if (column == null) return null
-			return { address: `/composition/columns/${column}/connect`, args: [{ type: 'i', value: 1 }], label: `Col${column}`, machine }
-		}
-		if (selection.type === 'group_column') {
-			const { group, column } = selection.groupColumn
-			if (group == null || column == null) return null
-			return { address: `/composition/groups/${group}/columns/${column}/connect`, args: [{ type: 'i', value: 1 }], label: `G${group}C${column}`, machine }
-		}
-		return null
+		const target = await this._readArenaSelection(machine)
+		return target ? { address: this._slotAddress(target), args: [{ type: 'i', value: 1 }], label: target.name, machine } : null
+	}
+
+	_removeReviewAction(review, index) {
+		review.extras.splice(index, 1)
+		if (!review.extras.length) delete review.slot.extraActions
+		this._actionRemoval = null
+		this._savePresetSlots()
+		this.checkFeedbacks('preset_slot', 'arena_control_slot')
 	}
 
 	// Shared velocity-nudge with smooth interpolation for VOL/MASTER/SPEED.
@@ -1302,7 +1405,7 @@ class ArenaOscInstance extends InstanceBase {
 		if (Math.abs(delta) < 1e-7) return  // nothing to do
 
 		// Read velocity state (set by _calcVelocityStep right before this call)
-		const velState = this._velocityLastPress[velKey]
+		const velState = this._velocityLastPress.get(velKey)
 		const interval = velState?.smoothedInterval ?? Infinity  // ms between encoder events
 
 		// Scale interpolation steps with rotation speed
@@ -1345,10 +1448,14 @@ class ArenaOscInstance extends InstanceBase {
 
 		// Keeps arena_control_panel_active and arena_rotary_target variables
 	// in sync with the corresponding state fields — call after any change.
+	_menuActive() {
+		return this._controlPanelActive || Boolean(this._clipActionPanel?.current())
+	}
+
 	_syncControlPanelVars() {
 		this.setVariableValues({
-			arena_control_panel_active: this._controlPanelActive ? '1' : '0',
-			arena_rotary_target: this._controlPanelRotaryTarget ?? '',
+			arena_control_panel_active: this._menuActive() ? '1' : '0',
+			arena_rotary_target: '',
 		})
 	}
 
@@ -1372,6 +1479,13 @@ class ArenaOscInstance extends InstanceBase {
 			const column = parseInt(columnConnectedMatch[1])
 			const value = args && args.length > 0 ? Number(args[0].value) : 0
 			if (Number.isFinite(value) && value >= 2) {
+				if (selection.connectedColumn === column) return true
+				const initial = !selection.seenConnectedColumn
+				selection.seenConnectedColumn = true
+				selection.connectedColumn = column
+				if (initial && machineState) return true
+				if (Date.now() - (selection.explicitAt || 0) < 350) return true
+				this._recordSelection(selection, machine, false)
 				selection.type = 'column'
 				selection.column = { column }
 				selection.lastColumnSelectTime = Date.now()
@@ -1382,7 +1496,7 @@ class ArenaOscInstance extends InstanceBase {
 				this.setVariableValues({ arena_selected_column: column, arena_last_select_type: 'column' })
 				if (this._remapSlot != null) this.checkFeedbacks('arena_control_slot')
 				this.checkFeedbacks('arena_last_select_type', 'preset_slot')
-			}
+			} else if (selection.connectedColumn === column) selection.connectedColumn = null
 			return true
 		}
 
@@ -1403,7 +1517,15 @@ class ArenaOscInstance extends InstanceBase {
 			const col = parseInt(_grpConnMatch[2])
 			const connVal = args && args.length > 0 ? +args[0].value : 0
 			if (isFinite(connVal) && connVal >= 2) {
+				selection.connectedGroups ||= new Map()
+				const unchanged = selection.connectedGroups.get(gn) === col
+				selection.connectedGroups.set(gn, col)
 				if (machine === 1) this.groupConnectedColumns.set(gn, col)
+				if (unchanged || Date.now() - (selection.explicitAt || 0) < 350) {
+					if (machine === 1) this.checkFeedbacks('oscGroupColumnConnected')
+					return true
+				}
+				this._recordSelection(selection, machine, false)
 				selection.type = 'group_column'
 				selection.groupColumn = { group: gn, column: col }
 				selection.lastColumnSelectTime = Date.now()
@@ -1418,8 +1540,9 @@ class ArenaOscInstance extends InstanceBase {
 				})
 				if (this._remapSlot != null) this.checkFeedbacks('arena_control_slot')
 				this.checkFeedbacks('arena_last_select_type', 'preset_slot')
-			} else if (machine === 1 && connVal === 0 && this.groupConnectedColumns.get(gn) === col) {
-				this.groupConnectedColumns.delete(gn)
+			} else if (connVal === 0) {
+				if (selection.connectedGroups?.get(gn) === col) selection.connectedGroups.delete(gn)
+				if (machine === 1 && this.groupConnectedColumns.get(gn) === col) this.groupConnectedColumns.delete(gn)
 			}
 			if (machine === 1) this.checkFeedbacks('oscGroupColumnConnected')
 			return true
@@ -1440,8 +1563,7 @@ class ArenaOscInstance extends InstanceBase {
 					if (this.editMode || this._quickAssignSlots.has(slotId)) {
 						this._assignSlot(slotId)
 					} else if (this.deleteMode) {
-						delete this.presetSlots[slotId]
-						this._savePresetSlots()
+						this._clearPresetSlot(slotId)
 						this.deleteMode = false
 						this._stopDeleteBlink()
 						this.setVariableValues({ arena_delete_mode: '0' })
@@ -1470,9 +1592,7 @@ class ArenaOscInstance extends InstanceBase {
 				if (slotClearMatch) {
 					if (firstArg === 0 || firstArg === false) return true
 					const slotId = parseInt(slotClearMatch[1])
-					delete this.presetSlots[slotId]
-					this._savePresetSlots()
-					this.checkFeedbacks('preset_slot')
+					this._clearPresetSlot(slotId)
 					return true
 				}
 
@@ -1482,6 +1602,7 @@ class ArenaOscInstance extends InstanceBase {
 					if (newState !== this.editMode) {
 						this.editMode = newState
 						if (newState) {
+							this._exitClipFx()
 							if (this.deleteMode) { this.deleteMode = false; this._stopDeleteBlink(); this.setVariableValues({ arena_delete_mode: '0' }) }
 							this._startEditBlink()
 						} else {
@@ -1499,6 +1620,7 @@ class ArenaOscInstance extends InstanceBase {
 					if (newState !== this.deleteMode) {
 						this.deleteMode = newState
 						if (newState) {
+							this._exitClipFx()
 							if (this.editMode) { this.editMode = false; this._stopEditBlink(); this.setVariableValues({ arena_edit_mode: '0' }) }
 							this._startDeleteBlink()
 						} else {
@@ -1513,7 +1635,7 @@ class ArenaOscInstance extends InstanceBase {
 				// {prefix}/bpm_tap  → tap tempo
 				if (sub === '/bpm_tap') {
 					if (firstArg !== 0 && firstArg !== false)
-						this._sendOSC('/composition/tempocontroller/tap', [])
+						this._sendOSC('/composition/tempocontroller/tempotap', [])
 					return true
 				}
 
@@ -1560,8 +1682,11 @@ class ArenaOscInstance extends InstanceBase {
 				}
 				// Suppress arenaLastSelectType update if a column was selected
 				// in the same OSC burst (Arena sends both when clicking a column)
-				const columnJustSelected = (Date.now() - selection.lastColumnSelectTime) < 200
+				const previousColumn = selection.type === 'group_column' ? selection.groupColumn.column : selection.column.column
+				const columnJustSelected = selection.type !== 'clip' && previousColumn === clip &&
+					clipSelectMatch[3] === 'selected' && (Date.now() - selection.lastColumnSelectTime) < 200
 				if (!columnJustSelected) {
+					this._recordSelection(selection, machine)
 					selection.type = 'clip'; selection.clip = { layer, clip }; this._lastSelectedMachine = machine
 					this.arenaLastSelectType = 'clip'
 					this.setVariableValues({
@@ -1584,6 +1709,7 @@ class ArenaOscInstance extends InstanceBase {
 			const column = parseInt(colSelectMatch[1])
 			const val = args && args.length > 0 ? args[0].value : 1
 			if (val === 1 || val === true || val === '1') {
+				this._recordSelection(selection, machine)
 				selection.type = 'column'; selection.column = { column }; this._lastSelectedMachine = machine
 				selection.lastColumnSelectTime = Date.now()
 				this._lastColumnSelectTime = selection.lastColumnSelectTime
@@ -1605,6 +1731,7 @@ class ArenaOscInstance extends InstanceBase {
 			const column = parseInt(groupColSelectMatch[2])
 			const val = args && args.length > 0 ? args[0].value : 1
 			if (val === 1 || val === true || val === '1') {
+				this._recordSelection(selection, machine)
 				selection.type = 'group_column'; selection.groupColumn = { group, column }; this._lastSelectedMachine = machine
 				selection.lastColumnSelectTime = Date.now()
 				this._lastColumnSelectTime = selection.lastColumnSelectTime
@@ -1752,71 +1879,61 @@ class ArenaOscInstance extends InstanceBase {
 	// Name query
 	// ---------------------------------------------------------------------------
 
-	async _queryName(oscPath, machine = 1) {
-		return new Promise((resolve) => {
-			const key = `${machine}:${oscPath}`
-			// Cancel any in-flight query for the same path to avoid timer leaks
-			if (this._pendingNameQueries[key]) {
-				clearTimeout(this._pendingNameQueries[key].timer)
-				this._pendingNameQueries[key].resolve('')
-				delete this._pendingNameQueries[key]
-			}
-
-			const timer = setTimeout(() => {
-				delete this._pendingNameQueries[key]
-				this.log('debug', `Name query timeout: ${oscPath}`)
-				resolve('')
-			}, NAME_QUERY_TIMEOUT)
-
-			this._pendingNameQueries[key] = { resolve, timer }
-			// Arena requires a string "?" argument to return the current value
-			this._sendOSC(oscPath, [{ type: 's', value: '?' }], machine).catch(() => {
-				clearTimeout(timer)
-				delete this._pendingNameQueries[key]
-				resolve('')
-			})
-		})
+	_recordSelection(selection, machine, explicit = true) {
+		this._selectionSequence = (this._selectionSequence || 0) + 1
+		selection.sequence = this._selectionSequence
+		selection.at = Date.now()
+		if (explicit) {
+			selection.explicitAt = selection.at
+			selection.explicitSequence = selection.sequence
+		}
+		this._lastSelectedMachine = machine
 	}
 
-	async _getClipName(layer, clip, machine = 1, fresh = false) {
+	async _queryName(oscPath, machine = 1) {
+		return this._queryOscValue(this._pendingNameQueries, oscPath, machine, null)
+	}
+
+	async _getClipName(layer, clip, machine = 1, fresh = false, distinguishTimeout = false) {
 		// Fast path: oscState already fetched this on clip connect (# already replaced)
-		if (!fresh && machine === 1 && this.oscState) {
-			const c = this.oscState.getActiveClip(layer)
+		const state = machine === 2 ? this.oscState2 : this.oscState
+		if (!fresh && state) {
+			const c = state.getActiveClip(layer)
 			if (c && c.activeClip === clip && c.name) return c.name
 		}
 		const raw = await this._queryName(`/composition/layers/${layer}/clips/${clip}/name`, machine)
-		return raw.replace(/#/g, String(clip))
+		return raw == null ? (distinguishTimeout ? null : '') : raw.replace(/#/g, String(clip))
 	}
 
 	async _getColumnName(column, machine = 1) {
 		const raw = await this._queryName(`/composition/columns/${column}/name`, machine)
-		return raw.replace(/#/g, String(column))
+		return (raw ?? '').replace(/#/g, String(column))
 	}
 
 	async _getGroupColumnName(group, column, machine = 1) {
 		const raw = await this._queryName(`/composition/groups/${group}/columns/${column}/name`, machine)
-		return raw.replace(/#/g, String(column))
+		return (raw ?? '').replace(/#/g, String(column))
 	}
 
 	async _queryFloat(oscPath, machine = 1) {
-		return new Promise((resolve) => {
-			const key = `${machine}:${oscPath}`
-			if (this._pendingFloatQueries[key]) {
-				clearTimeout(this._pendingFloatQueries[key].timer)
-				this._pendingFloatQueries[key].resolve(null)
-				delete this._pendingFloatQueries[key]
-			}
-			const timer = setTimeout(() => {
-				delete this._pendingFloatQueries[key]
-				resolve(null)
-			}, NAME_QUERY_TIMEOUT)
-			this._pendingFloatQueries[key] = { resolve, timer }
-			this._sendOSC(oscPath, [{ type: 's', value: '?' }], machine).catch(() => {
-				clearTimeout(timer)
-				delete this._pendingFloatQueries[key]
-				resolve(null)
-			})
-		})
+		return this._queryOscValue(this._pendingFloatQueries, oscPath, machine, null)
+	}
+
+	_queryOscValue(pending, path, machine, fallback) {
+		const key = `${machine}:${path}`
+		if (pending[key]) return pending[key].promise
+		const query = {}
+		query.promise = new Promise((resolve) => { query.resolve = resolve })
+		const fail = () => {
+			if (pending[key] !== query) return
+			clearTimeout(query.timer)
+			delete pending[key]
+			query.resolve(fallback)
+		}
+		query.timer = setTimeout(fail, NAME_QUERY_TIMEOUT)
+		pending[key] = query
+		this._sendOSC(path, [{ type: 's', value: '?' }], machine).catch(fail)
+		return query.promise
 	}
 
 	// Velocity encoder: shorter interval between presses = larger step.
@@ -1838,7 +1955,7 @@ class ArenaOscInstance extends InstanceBase {
 	//   Result: same number of encoder turns covers the full range regardless of scale.
 	_calcVelocityStep(key, minStep, maxStep, rangeSize = 1) {
 		const now = Date.now()
-		const state = this._velocityLastPress[key] ?? null
+		const state = this._velocityLastPress.get(key)
 		const elapsed = state ? now - state.time : Infinity
 
 		// ── Momentum (accumulates per press, exponential decay when idle) ──────
@@ -1858,7 +1975,7 @@ class ArenaOscInstance extends InstanceBase {
 			smoothedInterval = Infinity  // gap > 750ms resets speed history
 		}
 
-		this._velocityLastPress[key] = { time: now, momentum, smoothedInterval }
+		this._velocityLastPress.set(key, { time: now, momentum, smoothedInterval })
 
 		// ── Combine momentum + interval into a single [0,1] velocity factor ──
 		let velFactor
@@ -1956,8 +2073,29 @@ class ArenaOscInstance extends InstanceBase {
 	}
 
 	_savePresetSlots() {
+		this._pruneThumbnailCache()
+		if (this._clipActionPanel?.session && !this._clipActionPanel.current()) this._clipActionPanel.close()
+		if (this._addActionReviewSlot != null && !this.presetSlots[this._addActionReviewSlot]) {
+			this._addActionReviewSlot = null
+			this._stopActionMgrBlink()
+			this.checkFeedbacks('arena_control_slot')
+		}
 		// Persist inside module config (survives Companion restart)
-		this.saveConfig({ ...this.config, _presetSlots: this.presetSlots })
+		this.config._presetSlots = this.presetSlots
+		this.saveConfig({ ...this.config })
+	}
+
+	_clearPresetSlot(slotId) {
+		this._slotAssignments?.delete(slotId)
+		this._clearAssignmentError(slotId)
+		this._cancelQuickAssign(slotId)
+		delete this.presetSlots[slotId]
+		delete this._verifyResults[slotId]
+		delete this._autoVerifyResults?.[slotId]
+		if (this._remapSlot === slotId) this._remapSlot = null
+		if (!this._verifyMode && !Object.keys(this._autoVerifyResults || {}).length) this._stopVerifyBlink()
+		this._savePresetSlots()
+		this.checkFeedbacks('preset_slot', 'preset_slot_edit', 'arena_control_slot')
 	}
 
 	// ---------------------------------------------------------------------------
@@ -2056,14 +2194,24 @@ class ArenaOscInstance extends InstanceBase {
 		this._verifyResults = {}
 		this._remapSlot = null
 		this._remapOffset = null
-		this._stopVerifyBlink()
+		if (!Object.keys(this._autoVerifyResults || {}).length) this._stopVerifyBlink()
 		this.checkFeedbacks('preset_slot', 'arena_control_slot')
 		this.log('info', '[verify] Exited')
 	}
 
+	_slotVerification(slotId) {
+		const result = this._verifyResults?.[slotId] ?? this._autoVerifyResults?.[slotId]
+		return result?.slot && result.slot !== this.presetSlots[slotId] ? null : result
+	}
+
 	_syncAutoVerifyTimer() {
 		if (this._autoVerifyTimer) { clearInterval(this._autoVerifyTimer); this._autoVerifyTimer = null }
-		if (this.config.auto_verify_enabled !== true) return
+		if (this.config.auto_verify_enabled !== true) {
+			this._autoVerifyResults = {}
+			if (!this._verifyMode) this._stopVerifyBlink()
+			this.checkFeedbacks('preset_slot', 'arena_control_slot')
+			return
+		}
 		this._autoVerifyTimer = setInterval(() => {
 			this._runAutoVerify().catch((err) => this.log('warn', `[verify] Automatic scan failed: ${err.message}`))
 		}, 60000)
@@ -2072,44 +2220,57 @@ class ArenaOscInstance extends InstanceBase {
 	async _slotNameAtStoredPosition(slot) {
 		if (!slot) return ''
 		const machine = slot.machine || 1
-		if (slot.type === 'clip') return this._getClipName(slot.layer, slot.clip, machine, true)
-		if (slot.type === 'column') {
-			let name = await this._getColumnName(slot.column, machine)
-			if (!name || /^column\s*#?\s*\d+$/i.test(name.trim())) {
-				const clipName = await this._getLongestClipNameInColumn(slot.column, machine)
-				name = clipName ? `C${slot.column}\n(${truncLabel(clipName, 15)})` : `Col${slot.column}`
-			}
-			return name
-		}
+		if (slot.type === 'column') return this._getColumnLabel(slot.column, machine)
 		if (slot.type === 'group_column') return this._getGroupColumnName(slot.group, slot.column, machine)
 		return ''
+	}
+
+	async _inspectClipSlot(slot) {
+		const machine = slot.machine || 1
+		const { host, port } = this._restConnection(machine)
+		const data = host ? await fetchClip(host, port, slot.layer, slot.clip).catch((err) =>
+			err.status === 404 ? { connected: { value: 'Empty' } } : null) : null
+		const actual = data ? data.name?.value?.replace(/#/g, String(slot.clip)) ?? null :
+			await this._getClipName(slot.layer, slot.clip, machine, true, true)
+		const matchesId = slot.clipId && data?.id === slot.clipId
+		const broken = data?.connected?.value === 'Empty' ||
+			(slot.clipId && data?.id && !matchesId) || actual === '' ||
+			(Boolean(actual) && actual !== slot.name && !matchesId)
+		if (!broken && actual == null && !matchesId) return null
+		return { status: broken ? 'broken' : 'ok', expected: slot.name, actual: actual || null, slot }
 	}
 
 	async _runAutoVerify() {
 		if (this._autoVerifyRunning || this._verifyMode || this._verifyScanning) return
 		this._autoVerifyRunning = true
+		const previous = this._autoVerifyResults
 		try {
 			const entries = Object.entries(this.presetSlots)
 				.filter(([, slot]) => slot?.type === 'clip')
 				.map(([id, slot]) => [Number(id), slot])
 			const results = {}
-			// Two targeted name queries at a time; never wildcard and never REST.
+			// Query a pair at a time so verification can run during a show.
 			for (let i = 0; i < entries.length; i += 2) {
+				if (this._destroyed || this._verifyMode || this._autoVerifyResults !== previous) return
 				const batch = await Promise.all(entries.slice(i, i + 2).map(async ([slotId, slot]) => {
-					const actual = await this._getClipName(slot.layer, slot.clip, slot.machine || 1, true)
-					return [slotId, { status: actual && actual === slot.name ? 'ok' : 'broken', expected: slot.name, actual: actual || null }]
+					const current = await this._inspectClipSlot(slot)
+					return [slotId, current ?? previous[slotId]]
 				}))
-				for (const [slotId, result] of batch) results[slotId] = result
+				for (const [slotId, result] of batch) {
+					if (result?.status === 'broken' && this.presetSlots[slotId] === result.slot) results[slotId] = result
+				}
 			}
-			const broken = Object.values(results).filter((result) => result.status === 'broken').length
+			if (this._destroyed || this._verifyMode || this._autoVerifyResults !== previous) return
+			this._autoVerifyResults = results
+			const broken = Object.keys(results).length
 			if (broken > 0) {
-				this._verifyResults = results
-				this._verifyMode = true
 				this._startVerifyBlink()
 				this.log('warn', `[verify] Automatic scan: ${broken}/${entries.length} clip slot(s) moved`)
 			} else if (entries.length > 0) {
+				this._stopVerifyBlink()
 				this.log('debug', `[verify] Automatic scan: all ${entries.length} clip slot(s) OK`)
 			}
+			this.checkFeedbacks('preset_slot', 'arena_control_slot')
 		} finally {
 			this._autoVerifyRunning = false
 		}
@@ -2120,18 +2281,25 @@ class ArenaOscInstance extends InstanceBase {
 	async _runVerify() {
 		this._verifyScanning = true
 		this._verifyResults = {}
+		const results = this._verifyResults
 		this._remapSlot = null
 		this._remapOffset = null
 		this.checkFeedbacks('preset_slot', 'arena_control_slot')
 
 		const slotIds = Object.keys(this.presetSlots).map(Number).sort((a, b) => a - b)
 		for (const slotId of slotIds) {
-			if (!this._verifyMode) break  // user cancelled mid-scan
+			if (this._verifyResults !== results || !this._verifyMode) return
 			const slot = this.presetSlots[slotId]
 			if (!slot) continue
-			const actual = await this._slotNameAtStoredPosition(slot)
-			const status = (actual && actual === slot.name) ? 'ok' : 'broken'
-			this._verifyResults[slotId] = { status, expected: slot.name, actual: actual || null }
+			let result
+			if (slot.type === 'clip') result = await this._inspectClipSlot(slot)
+			else {
+				const actual = await this._slotNameAtStoredPosition(slot)
+				if (actual) result = { status: actual === slot.name ? 'ok' : 'broken', expected: slot.name, actual, slot }
+			}
+			if (this._verifyResults !== results || !this._verifyMode) return
+			if (this.presetSlots[slotId] !== slot) continue
+			if (result) results[slotId] = result
 			// Refresh the scanned slot immediately so the user sees it update slot-by-slot
 			this.checkFeedbacks('preset_slot')
 		}
@@ -2143,7 +2311,8 @@ class ArenaOscInstance extends InstanceBase {
 		if (!this._verifyMode) return
 
 		if (broken === 0) {
-			this.log('info', `[verify] All ${slotIds.length} slot(s) OK`)
+			const checked = Object.keys(results).length
+			this.log('info', `[verify] ${checked} slot(s) OK, ${slotIds.length - checked} unconfirmed`)
 			this._cancelVerifyMode()
 		} else {
 			this._startVerifyBlink()
@@ -2151,40 +2320,38 @@ class ArenaOscInstance extends InstanceBase {
 		}
 	}
 
-	// Fix a single slot to the current Arena selection and record offset for bulk fix.
-	// Preserves color and extraActions (extra actions are layout-independent).
+	_remapCandidate() {
+		const machine = this._lastSelectedMachine || 1
+		const selection = this._machineSelections[machine]
+		if (this._remapSlot == null || !selection.explicitSequence ||
+			selection.explicitSequence <= this._remapSelectionAfter || selection.explicitSequence !== selection.sequence) return null
+		const position = selection.type === 'clip' ? selection.clip : selection.type === 'column' ? selection.column : selection.groupColumn
+		return { type: selection.type, machine, sequence: selection.sequence, ...position }
+	}
+
 	async _fixSlotToCurrentSelection(slotId) {
 		const slot = this.presetSlots[slotId]
-		if (!slot || !this.arenaLastSelectType) {
-			this.log('warn', '[verify] Nothing selected in Arena — click the correct clip/column first')
-			return false
+		const candidate = this._remapCandidate()
+		if (!slot || !candidate) return false
+		const results = this._verifyResults
+		const next = await this._readArenaSelection(candidate.machine, false)
+		if (!next || this.presetSlots[slotId] !== slot || this._remapSlot !== slotId || this._verifyResults !== results ||
+			this._remapCandidate()?.sequence !== candidate.sequence) return false
+		Object.assign(next, { color: slot.color, extraActions: slot.extraActions, thumbnailHidden: slot.thumbnailHidden })
+		if (next.type === 'clip') Object.assign(next, { clipFx: slot.clipFx, clipActions: slot.clipActions })
+		this._remapOffset = null
+		if (next.type === slot.type && next.machine === (slot.machine || 1)) {
+			const layerDelta = next.type === 'clip' ? next.layer - slot.layer : 0
+			const clipDelta = next.type === 'clip' ? next.clip - slot.clip : 0
+			const columnDelta = next.type !== 'clip' ? next.column - slot.column : 0
+			const groupDelta = next.type === 'group_column' ? next.group - slot.group : 0
+			this._remapOffset = { type: next.type, machine: next.machine, layerDelta, clipDelta, columnDelta, groupDelta }
 		}
-		const { color, extraActions } = slot
-		const machine = this._lastSelectedMachine || slot.machine || 1
-		const newType = this.arenaLastSelectType
-
-		if (newType === 'clip') {
-			const { layer, clip } = this.arenaSelectedClip
-			if (layer == null || clip == null) return false
-			const name = await this._getClipName(layer, clip, machine, true) || slot.name
-			if (slot.type === 'clip') this._remapOffset = { type: 'clip', layerDelta: layer - slot.layer, clipDelta: clip - slot.clip }
-			this.presetSlots[slotId] = { type: 'clip', layer, clip, name, color, extraActions, machine }
-		} else if (newType === 'column') {
-			const { column } = this.arenaSelectedColumn
-			if (column == null) return false
-			const name = await this._getColumnName(column, machine) || slot.name
-			if (slot.type === 'column') this._remapOffset = { type: 'column', columnDelta: column - slot.column }
-			this.presetSlots[slotId] = { type: 'column', column, name, color, extraActions, machine }
-		} else if (newType === 'group_column') {
-			const { group, column } = this.arenaSelectedGroupColumn
-			if (group == null || column == null) return false
-			const name = await this._getGroupColumnName(group, column, machine) || slot.name
-			if (slot.type === 'group_column') this._remapOffset = { type: 'group_column', groupDelta: group - slot.group, columnDelta: column - slot.column }
-			this.presetSlots[slotId] = { type: 'group_column', group, column, name, color, extraActions, machine }
-		}
-
-		this._verifyResults[slotId] = { status: 'ok', expected: this.presetSlots[slotId].name, actual: this.presetSlots[slotId].name }
+		this.presetSlots[slotId] = next
+		delete this._autoVerifyResults[slotId]
+		results[slotId] = { status: 'ok', expected: next.name, actual: next.name, slot: next }
 		this._savePresetSlots()
+		if (next.type === 'clip' && !next.thumbnailHidden) void this._loadSlotThumbnail(slotId, null, false, true)
 		this.log('info', `[verify] Slot ${slotId} fixed`)
 		return true
 	}
@@ -2194,34 +2361,40 @@ class ArenaOscInstance extends InstanceBase {
 	async _applyRemapOffset() {
 		const off = this._remapOffset
 		if (!off) return
-		const brokenIds = Object.entries(this._verifyResults)
+		const results = this._verifyResults
+		const brokenSlots = Object.entries(results)
 			.filter(([, r]) => r.status === 'broken')
-			.map(([id]) => Number(id))
 
 		let fixed = 0
-		for (const slotId of brokenIds) {
+		for (const [slotId, result] of brokenSlots) {
 			const slot = this.presetSlots[slotId]
-			if (!slot || slot.type !== off.type) continue
+			if (!slot || (result.slot && result.slot !== slot) || slot.type !== off.type || (slot.machine || 1) !== off.machine) continue
 			let newSlot = null, newName = ''
 			if (off.type === 'clip') {
 				const nl = slot.layer + off.layerDelta, nc = slot.clip + off.clipDelta
+				if (nl < 1 || nc < 1) continue
 				newName = await this._getClipName(nl, nc, slot.machine || 1, true)
-				if (newName && newName === this._verifyResults[slotId].expected)
+				if (newName && newName === result.expected)
 					newSlot = { ...slot, layer: nl, clip: nc, name: newName }
 			} else if (off.type === 'column') {
 				const nc = slot.column + off.columnDelta
-				newName = await this._getColumnName(nc)
-				if (newName && newName === this._verifyResults[slotId].expected)
+				if (nc < 1) continue
+				newName = await this._getColumnLabel(nc, off.machine)
+				if (newName && newName === result.expected)
 					newSlot = { ...slot, column: nc, name: newName }
 			} else if (off.type === 'group_column') {
 				const ng = slot.group + off.groupDelta, nc = slot.column + off.columnDelta
-				newName = await this._getGroupColumnName(ng, nc)
-				if (newName && newName === this._verifyResults[slotId].expected)
+				if (ng < 1 || nc < 1) continue
+				newName = await this._getGroupColumnName(ng, nc, off.machine)
+				if (newName && newName === result.expected)
 					newSlot = { ...slot, group: ng, column: nc, name: newName }
 			}
-			if (newSlot) {
+			if (this._verifyResults !== results) return
+			if (newSlot && this.presetSlots[slotId] === slot) {
 				this.presetSlots[slotId] = newSlot
-				this._verifyResults[slotId] = { status: 'ok', expected: newSlot.name, actual: newSlot.name }
+				delete this._autoVerifyResults[slotId]
+				results[slotId] = { status: 'ok', expected: newSlot.name, actual: newSlot.name, slot: newSlot }
+				if (newSlot.type === 'clip' && !newSlot.thumbnailHidden) void this._loadSlotThumbnail(slotId, null, false, true)
 				fixed++
 			}
 		}
@@ -2271,6 +2444,7 @@ class ArenaOscInstance extends InstanceBase {
 
 	// Start a 3-second quick-assign highlight on a slot
 	_startQuickAssign(slotId) {
+		this._clearAssignmentError(slotId)
 		// Cancel existing timer for this slot if any
 		if (this._quickAssignTimers[slotId]) {
 			clearTimeout(this._quickAssignTimers[slotId])
@@ -2297,56 +2471,159 @@ class ArenaOscInstance extends InstanceBase {
 	// ---------------------------------------------------------------------------
 
 	async _assignSlot(slotId) {
-		this.log('info', `Assigning slot ${slotId}`)
+		if (this._slotAssignments.has(slotId)) return
 		const machine = this._lastSelectedMachine || 1
-		const selection = this._machineSelections[machine]
-
-		if (selection.type === 'clip') {
-			const { layer, clip } = selection.clip
-			if (layer == null || clip == null) { this.log('warn', 'No clip selected yet'); return }
-			const name = await this._getClipName(layer, clip, machine, true)
-			this.presetSlots[slotId] = { type: 'clip', layer, clip, name: name || `L${layer}C${clip}`, machine }
-		} else if (selection.type === 'column') {
-			const { column } = selection.column
-			if (column == null) { this.log('warn', 'No column selected yet'); return }
-			let name = await this._getColumnName(column, machine)
-			if (!name || /^column\s*#?\s*\d+$/i.test(name.trim())) {
-				const clipName = await this._getLongestClipNameInColumn(column, machine)
-				name = clipName ? `C${column}\n(${truncLabel(clipName, 15)})` : `Col${column}`
-			}
-			this.presetSlots[slotId] = { type: 'column', column, name, machine }
-		} else if (selection.type === 'group_column') {
-			const { group, column } = selection.groupColumn
-			if (group == null || column == null) { this.log('warn', 'No group column selected yet'); return }
-			const name = await this._getGroupColumnName(group, column, machine)
-			this.presetSlots[slotId] = { type: 'group_column', group, column, name: name || `G${group}C${column}`, machine }
-		} else {
-			this.log('warn', 'No Arena selection — select a clip or column first')
-			return
-		}
-
-		this.log('info', `Slot ${slotId} = ${JSON.stringify(this.presetSlots[slotId])}`)
-		this._savePresetSlots()
-		if (this.presetSlots[slotId].type === 'clip' && this._thumbnailsEnabled()) await this._loadSlotThumbnail(slotId, null, true, true)
-
-		// Auto-exit edit mode and quick-assign mode
-		this.editMode = false
-		this._stopEditBlink()
+		const previous = this.presetSlots[slotId]
 		this._cancelQuickAssign(slotId)
-		this.setVariableValues({ arena_edit_mode: '0' })
-		this.checkFeedbacks('preset_slot', 'preset_slot_edit')
+		this._clearAssignmentError(slotId)
+		const assignment = {}
+		this._slotAssignments.set(slotId, assignment)
+		if (!this._assignmentTimer) {
+			this._assignmentTimer = setInterval(() => {
+				this._assignmentFrame = (this._assignmentFrame + 1) % 8
+				this.checkFeedbacks('preset_slot')
+			}, 125)
+		}
+		this.checkFeedbacks('preset_slot')
+		try {
+			const slot = await this._readArenaSelection(machine)
+			if (this._slotAssignments.get(slotId) !== assignment || this.presetSlots[slotId] !== previous) return
+			if (!slot) {
+				this._showAssignmentError(slotId, 'PICK IN\nARENA')
+				return
+			}
+			if (previous) {
+				slot.color = previous.color
+				slot.thumbnailHidden = previous.thumbnailHidden
+				slot.extraActions = previous.extraActions
+				if (slot.clipId && slot.clipId === previous.clipId && slot.machine === (previous.machine || 1)) {
+					slot.clipFx = previous.clipFx
+					slot.clipActions = previous.clipActions
+				}
+			}
+			this.presetSlots[slotId] = slot
+			delete this._verifyResults[slotId]
+			delete this._autoVerifyResults[slotId]
+			this._savePresetSlots()
+			this.editMode = false
+			this._stopEditBlink()
+			this.setVariableValues({ arena_edit_mode: '0' })
+			this.log('info', `Slot ${slotId} assigned: ${slot.name}`)
+			if (slot.type === 'clip' && !slot.thumbnailHidden) void this._loadSlotThumbnail(slotId, null, false, true)
+		} catch (err) {
+			if (this._slotAssignments.get(slotId) === assignment) this._showAssignmentError(slotId, 'NO SIGNAL\nFROM ARENA')
+			this.log('warn', `[assign] Slot ${slotId}: ${err.message}`)
+		} finally {
+			if (this._slotAssignments.get(slotId) === assignment) this._slotAssignments.delete(slotId)
+			if (!this._slotAssignments.size) {
+				clearInterval(this._assignmentTimer)
+				this._assignmentTimer = null
+			}
+			this.checkFeedbacks('preset_slot', 'preset_slot_edit')
+		}
+	}
+
+	_showAssignmentError(slotId, text) {
+		this._clearAssignmentError(slotId)
+		const timer = setTimeout(() => {
+			this._assignmentErrors.delete(slotId)
+			this.checkFeedbacks('preset_slot')
+		}, 4500)
+		this._assignmentErrors.set(slotId, { text, timer })
+	}
+
+	_clearAssignmentError(slotId) {
+		clearTimeout(this._assignmentErrors?.get(slotId)?.timer)
+		this._assignmentErrors?.delete(slotId)
+	}
+
+	async _readArenaSelection(machine, allowRestFocus = true) {
+		const selection = this._machineSelections[machine]
+		if (selection.type === 'column') {
+			const { column } = selection.column
+			const name = await this._getColumnLabel(column, machine)
+			return name ? { type: 'column', column, name, machine } : null
+		}
+		if (selection.type === 'group_column') {
+			const { group, column } = selection.groupColumn
+			const name = await this._getGroupColumnName(group, column, machine)
+			return name ? { type: 'group_column', group, column, name, machine } : null
+		}
+		const { host, port } = this._restConnection(machine)
+		const freshOSC = Date.now() - (selection.at || 0) <= 400
+		let { layer, clip } = selection.type === 'clip' ? selection.clip : {}
+		let data
+		if (host) {
+			const [positional, selected] = await Promise.all([
+				layer && clip ? fetchClip(host, port, layer, clip, 700).catch((err) => err.status === 404 ? { connected: { value: 'Empty' } } : null) : null,
+				allowRestFocus ? fetchSelectedClip(host, port).catch(() => null) : null,
+			])
+			data = positional
+			if (selected && selected.id !== data?.id && (!layer || !freshOSC)) {
+				if (selected.connected?.value === 'Empty') return null
+				const selectedLayer = await fetchSelectedLayer(host, port).catch(() => null)
+				const index = Array.isArray(selectedLayer?.clips) ? selectedLayer.clips.findIndex((item) => item?.id === selected.id) : -1
+				if (index < 0) return null
+				clip = index + 1
+				const rows = await this._columnClipData(clip, machine, (item) => item.id === selected.id)
+				const match = rows.find((row) => row.data.id === selected.id)
+				if (!match) return null
+				layer = match.layer
+				data = match.data
+			}
+		}
+		if (!layer || !clip || data?.connected?.value === 'Empty') return null
+		const name = data?.name?.value?.replace(/#/g, String(clip)) || await this._getClipName(layer, clip, machine, true)
+		if (!name && !data?.id) return null
+		return { type: 'clip', layer, clip, name: name || `L${layer}C${clip}`, machine, ...(data?.id && { clipId: data.id }) }
+	}
+
+	async _columnClipData(column, machine, until = () => false) {
+		const { host, port } = this._restConnection(machine)
+		const rows = []
+		const deadline = Date.now() + 2400
+		const batchSize = 6
+		for (let start = 1; host && start <= 512 && Date.now() < deadline; start += batchSize) {
+			const batch = await Promise.all(Array.from({ length: batchSize }, async (_, offset) => {
+				const layer = start + offset
+				try {
+					return { layer, data: await fetchClip(host, port, layer, column, 600) }
+				} catch (err) {
+					return { layer, missing: err.status === 404 }
+				}
+			}))
+			rows.push(...batch.filter((row) => row.data))
+			if (batch.some((row) => row.missing || (row.data && until(row.data))) || batch.every((row) => !row.data)) break
+		}
+		return rows
+	}
+
+	async _getColumnLabel(column, machine) {
+		const { host, port } = this._restConnection(machine)
+		const columnData = host ? await fetchColumn(host, port, column).catch(() => null) : null
+		const name = columnData ? (columnData.name?.value || '').replace(/#/g, String(column)) :
+			await this._getColumnName(column, machine)
+		if (name && !/^column\s*#?\s*\d+$/i.test(name.trim())) return name
+		let clipName
+		if (columnData) {
+			const rows = await this._columnClipData(column, machine)
+			const duration = (data) => data.transport?.controls?.duration?.value ?? (data.transport?.position?.max || 0) / 1000
+			clipName = rows.map((row) => row.data).filter((data) => data.name?.value && data.connected?.value !== 'Empty')
+				.sort((a, b) => duration(b) - duration(a))[0]?.name?.value?.replace(/#/g, String(column))
+		} else if (name) clipName = await this._getLongestClipNameInColumn(column, machine)
+		if (clipName) return `C${column}\n(${truncLabel(clipName, 15)})`
+		return name || columnData ? `Col${column}` : ''
 	}
 
 	async _getLongestClipNameInColumn(column, machine = 1) {
 		const count = Math.max(1, Math.min(64, parseInt(this.config.osc_num_layers ?? 10) || 10))
 		const rows = []
-		// Limit the user-triggered scan to two layers (four requests) at a time.
-		for (let start = 1; start <= count; start += 2) {
-			const batch = await Promise.all([start, start + 1].filter((layer) => layer <= count).map(async (layer) => {
-				const [name, duration] = await Promise.all([
-					this._getClipName(layer, column, machine, true),
-					this._queryFloat(`/composition/layers/${layer}/clips/${column}/transport/position/behaviour/duration`, machine),
-				])
+		// Ask for names first, so empty slots never incur a duration query.
+		for (let start = 1; start <= count; start += 8) {
+			const batch = await Promise.all(Array.from({ length: Math.min(8, count - start + 1) }, async (_, i) => {
+				const layer = start + i
+				const name = await this._getClipName(layer, column, machine, true)
+				const duration = name ? await this._queryFloat(`/composition/layers/${layer}/clips/${column}/transport/position/behaviour/duration`, machine) : null
 				return { name, duration: Number(duration) || 0 }
 			}))
 			rows.push(...batch)
@@ -2355,7 +2632,9 @@ class ArenaOscInstance extends InstanceBase {
 	}
 
 	_thumbnailKey(slot) {
-		return slot?.type === 'clip' ? `${slot.machine || 1}:${slot.layer}:${slot.clip}` : null
+		if (slot?.type !== 'clip') return null
+		const position = `${slot.machine || 1}:${slot.layer}:${slot.clip}`
+		return slot.clipId ? `${position}:id-${slot.clipId}` : position
 	}
 
 	_thumbnailLabel(label) {
@@ -2404,112 +2683,160 @@ class ArenaOscInstance extends InstanceBase {
 		return String(text).includes('\n') ? text : `${text}\n\u2800`
 	}
 
-	_isBlackThumbnail(encoded) {
-		try {
-			const png = PNG.sync.read(Buffer.from(encoded, 'base64'))
-			for (let i = 0; i < png.data.length; i += 4) {
-				if (png.data[i + 3] > 0 && (png.data[i] > 8 || png.data[i + 1] > 8 || png.data[i + 2] > 8)) return false
-			}
-			return true
-		} catch {
-			return false
-		}
-	}
-
 	_thumbnailFrameHeight(width, height) {
 		return Math.max(1, Math.min(height, Math.round(width * 9 / 16)))
 	}
 
-	_fetchClipThumbnail(host, port, layer, clip) {
-		return fetchClipThumbnail(host, port, layer, clip)
+	_fetchClipThumbnail(host, port, layer, clip, clipId, signal) {
+		return fetchClipThumbnail(host, port, layer, clip, 2500, clipId, signal)
 	}
 
-	async _loadSlotThumbnail(slotId, explicitSlot = null, notify = true, force = false) {
-		this._thumbnailBlack ||= new Map()
-		if (!this._thumbnailsEnabled()) {
-			if (notify) this.log('info', '[thumbnail] Disabled in module settings')
-			return false
+	_discardThumbnail(key) {
+		this._thumbnailBuffers.delete(key)
+		this._thumbnailRevisions?.delete(key)
+		for (const cacheKey of this._thumbnailRenderCache.keys()) {
+			if (cacheKey.startsWith(`${key}:`)) this._thumbnailRenderCache.delete(cacheKey)
 		}
+	}
+
+	async _loadSlotThumbnail(slotId, explicitSlot = null, notify = true, force = false, refresh = false) {
+		if (!this._thumbnailsEnabled() || this._destroyed) return false
 		const slot = explicitSlot || this.presetSlots[slotId]
-		if (!slot || slot.type !== 'clip') {
+		if (slot?.type !== 'clip') {
 			if (notify) this.log('warn', '[thumbnail] Select a preset slot assigned to a clip')
 			return false
 		}
 		const key = this._thumbnailKey(slot)
-		if (force) {
-			const pending = this._thumbnailLoads.get(key)
-			if (pending) await pending.catch(() => {})
-			this._thumbnailBuffers.delete(key)
-			this._thumbnailBlack.delete(key)
-			for (const cacheKey of this._thumbnailRenderCache.keys()) {
-				if (cacheKey.startsWith(`${key}:`)) this._thumbnailRenderCache.delete(cacheKey)
-			}
-		}
-		if (this._thumbnailBuffers.has(key)) {
-			if (!this._thumbnailBlack.has(key)) this._thumbnailBlack.set(key, this._isBlackThumbnail(this._thumbnailBuffers.get(key)))
-			if (notify && slot.thumbnailHidden) {
-				delete slot.thumbnailHidden
-				this._savePresetSlots()
-			}
-			this.checkFeedbacks('preset_slot')
-			return true
-		}
-		const machine = slot.machine || 1
-		const host = machine === 2 ? this.targetHost2 : this.targetHost
-		const port = machine === 2 ? this.config.restPort2 : this.config.restPort
-		try {
+		const signal = this._thumbnailScope.signal
+		let loaded = this._thumbnailBuffers.has(key) && !force && !refresh
+		if (!loaded) {
 			let load = this._thumbnailLoads.get(key)
 			if (!load) {
-				load = this._fetchClipThumbnail(host, port || 8080, slot.layer, slot.clip)
+				const { host, port } = this._restConnection(slot.machine || 1)
+				if (!host || this._thumbnailLoads.size >= 2) {
+					this._thumbnailAttempts.set(key, Date.now() + (host ? 1000 : 5000))
+					return false
+				}
+				load = this._refreshSlotThumbnail(slot, key, host, port, force, signal, notify).then((result) => {
+					if (!signal.aborted) this._thumbnailAttempts.set(key, Date.now() + (result ? 45000 : 5000))
+					return result
+				}, (err) => {
+					if (!signal.aborted) this._thumbnailAttempts.set(key, Date.now() + 5000)
+					throw err
+				}).finally(() => {
+					if (this._thumbnailLoads.get(key) === load) this._thumbnailLoads.delete(key)
+				})
 				this._thumbnailLoads.set(key, load)
 			}
-			const encoded = await load
-			if (!encoded) throw new Error('empty thumbnail')
-			// Keep the compact PNG. It is decoded and resized to the actual button
-			// dimensions by the feedback callback, avoiding oversized config storage.
-			this._thumbnailBuffers.set(key, encoded)
-			this._thumbnailBlack.set(key, this._isBlackThumbnail(encoded))
-			if (notify && slot.thumbnailHidden) {
-				delete slot.thumbnailHidden
-				this._savePresetSlots()
+			try { loaded = await load } catch (err) {
+				if (notify && !signal.aborted) this.log('warn', `[thumbnail] Slot ${slotId}: ${err.message}`)
 			}
-			for (const cacheKey of this._thumbnailRenderCache.keys()) {
-				if (cacheKey.startsWith(`${key}:`)) this._thumbnailRenderCache.delete(cacheKey)
-			}
-			this.checkFeedbacks('preset_slot')
-			if (notify) this.log('info', `[thumbnail] Loaded M${machine} L${slot.layer}C${slot.clip}${slotId == null ? '' : ` for slot ${slotId}`}`)
-			return true
-		} catch (err) {
-			if (notify) this.log('warn', `[thumbnail] Slot ${slotId}: ${err.message}`)
-			return false
-		} finally {
-			this._thumbnailLoads.delete(key)
 		}
+		if (signal.aborted) return false
+		if (loaded && notify && slot.thumbnailHidden && this.presetSlots[slotId] === slot) {
+			delete slot.thumbnailHidden
+			this._savePresetSlots()
+		}
+		this.checkFeedbacks('preset_slot')
+		return loaded
 	}
 
-	async _thumbnailForButton(encoded, width, height) {
-		const src = PNG.sync.read(Buffer.from(encoded, 'base64'))
-		const frameHeight = this._thumbnailFrameHeight(width, height)
-		// Companion 5 receives this as a dedicated, positioned image element.
-		// The buffer therefore contains only the 16:9 frame, not the label area.
-		const out = Buffer.alloc(width * frameHeight * 4)
-		for (let i = 0; i < out.length; i += 4) out[i] = 255 // opaque black
-		const scale = Math.max(width / src.width, frameHeight / src.height)
-		const offsetX = (width - src.width * scale) / 2
-		const offsetY = (frameHeight - src.height * scale) / 2
-		for (let y = 0; y < frameHeight; y++) {
-			const sy = Math.min(src.height - 1, Math.max(0, Math.floor((y - offsetY) / scale)))
-			for (let x = 0; x < width; x++) {
-				const sx = Math.min(src.width - 1, Math.max(0, Math.floor((x - offsetX) / scale)))
-				const si = (sy * src.width + sx) * 4
-				const di = (y * width + x) * 4
-				out[di] = src.data[si + 3]
-				out[di + 1] = src.data[si]
-				out[di + 2] = src.data[si + 1]
-				out[di + 3] = src.data[si + 2]
-			}
+	async _refreshSlotThumbnail(slot, key, host, port, force, signal, allowHidden) {
+		const { layer, clip } = slot
+		let notFound = false
+		const data = await fetchClip(host, port, layer, clip, 700, signal).catch((err) => {
+			notFound = err.status === 404
+			return null
+		})
+		if (signal.aborted) return false
+		const name = data?.name?.value?.replace(/#/g, String(clip))
+		const differentClip = slot.clipId && data?.id ? slot.clipId !== data.id :
+			name && name !== slot.name && slot.name !== `L${layer}C${clip}`
+		const missing = data?.thumbnail && (!Number(data.thumbnail.last_update) || data.thumbnail.path?.endsWith('/dummy'))
+		if (data?.connected?.value === 'Empty' || differentClip || missing) {
+			this._discardThumbnail(key)
+			return false
 		}
-		return out.toString('base64')
+		const revision = data?.thumbnail?.last_update ? `${data.id}:${data.thumbnail.last_update}` : null
+		const previous = this._thumbnailRevisions.get(key)
+		if (!force && revision && previous?.revision === revision) {
+			if (previous.rejected) return false
+			if (this._thumbnailBuffers.get(key)) return true
+		}
+		let encoded
+		try { encoded = await this._fetchClipThumbnail(host, port, layer, clip, data?.id, signal) } catch (err) {
+			if (notFound && err.status === 404 && !signal.aborted) this._discardThumbnail(key)
+			throw err
+		}
+		if (!encoded || signal.aborted) return false
+		let frame
+		try { frame = await prepareThumbnail(encoded) } catch (err) {
+			if (!signal.aborted) {
+				this._discardThumbnail(key)
+				if (revision) this._thumbnailRevisions.set(key, { revision, rejected: true })
+			}
+			throw err
+		}
+		const stillUsed = Object.values(this.presetSlots).some((item) =>
+			this._thumbnailKey(item) === key && (!item.thumbnailHidden || (allowHidden && item === slot)))
+		if (signal.aborted || !stillUsed) return false
+		this._discardThumbnail(key)
+		this._thumbnailBuffers.set(key, frame)
+		this._thumbnailRevisions.set(key, { revision, rejected: false })
+		return true
+	}
+
+	_thumbnailForButton(frame, width, height) {
+		return renderThumbnail(frame, width, this._thumbnailFrameHeight(width, height))
+	}
+
+	async _fxSlotFeedback(slot, label, slotId, image) {
+		const width = image?.width || 72
+		const height = image?.height || 72
+		const scale = Math.max(1, Math.floor(Math.min(width / 30, height / 30)))
+		const banner = Math.round(height * 0.21)
+		const pixels = Buffer.alloc(width * height * 4)
+		const left = Math.round((width - 25 * scale) / 2)
+		const top = Math.max(0, Math.round((banner - 5 * scale) / 2))
+		FX_BADGE_GLYPHS.forEach((glyph, index) => {
+			const x0 = left + (index * 4 + (index > 1 ? 2 : 0)) * scale
+			for (let row = 0; row < glyph.length; row++) {
+				for (let column = 0; column < glyph[row].length; column++) {
+					if (glyph[row][column] !== '1') continue
+					for (let dy = 0; dy < scale; dy++) {
+						for (let dx = 0; dx < scale; dx++) {
+							const x = x0 + column * scale + dx
+							const y = top + row * scale + dy
+							if (x < 0 || x >= width || y >= banner) continue
+							pixels.fill(255, (y * width + x) * 4, (y * width + x + 1) * 4)
+						}
+					}
+				}
+			}
+		})
+		const key = this._thumbnailKey(slot)
+		const encoded = this._thumbnailBuffers.get(key)
+		if (encoded && this._thumbnailsEnabled() && !slot.thumbnailHidden) {
+			const thumbWidth = Math.max(1, Math.round(width * 0.79))
+			const availableHeight = Math.max(1, Math.floor(height * 0.48))
+			const thumbHeight = this._thumbnailFrameHeight(thumbWidth, availableHeight)
+			const inset = Math.round((width - thumbWidth) / 2)
+			try {
+				const frame = Buffer.from(await this._cachedThumbnailForButton(key, encoded, thumbWidth, availableHeight), 'base64')
+				for (let y = 0; y < thumbHeight; y++) {
+					frame.copy(pixels, ((banner + y) * width + inset) * 4, y * thumbWidth * 4, (y + 1) * thumbWidth * 4)
+				}
+			} catch {}
+		}
+		const panel = this._clipActionPanel
+		const active = panel.current() && panel.session.slotId === slotId && panel.session.mode === 'live' && panel.session.blink
+		return {
+			text: this._thumbnailButtonText({}, label, width),
+			bgcolor: active ? this._rgb(0, 140, 50) : (slot.color ?? this._rgb(45, 28, 79)),
+			color: this._rgb(255, 255, 255), size: '6', alignment: 'center:bottom',
+			imageBuffer: this._machineBadge(pixels.toString('base64'), width, height, slot.machine || 1),
+			imageBufferEncoding: { pixelFormat: 'ARGB' },
+		}
 	}
 
 	_noParkingIcon(width, height) {
@@ -2545,9 +2872,10 @@ class ArenaOscInstance extends InstanceBase {
 
 	async _cachedThumbnailForButton(key, encoded, width, height) {
 		const cacheKey = `${key}:${width}x${height}`
-		if (this._thumbnailRenderCache.has(cacheKey)) return this._thumbnailRenderCache.get(cacheKey)
-		const rendered = await this._thumbnailForButton(encoded, width, height)
-		this._thumbnailRenderCache.set(cacheKey, rendered)
+		const cached = this._thumbnailRenderCache.get(cacheKey)
+		if (cached) return cached
+		const rendered = this._thumbnailForButton(encoded, width, height)
+		if (this._thumbnailBuffers.get(key) === encoded) this._thumbnailRenderCache.set(cacheKey, rendered)
 		return rendered
 	}
 
@@ -2575,16 +2903,64 @@ class ArenaOscInstance extends InstanceBase {
 		return buf.toString('base64')
 	}
 
+	_exitClipFx(publish = true) {
+		const wasArmed = this._clipFxArmed
+		this._clipFxArmed = false
+		this._clipActionPanel.close(publish)
+		if (wasArmed && publish) this.checkFeedbacks('arena_control_slot')
+	}
+
+	_setToolsPanel(active, publish = true) {
+		this._controlPanelActive = active
+		if (!active) {
+			clearTimeout(this._massDeleteArmTimer)
+			this._massDeleteArmTimer = null
+			this._massDeleteArmed = false
+			this._paintMode = false
+			this._paintPickerActive = false
+			this._thumbnailMode = false
+			this._clearAppearanceMode = false
+			this._addActionArmed = false
+			this._addActionReviewSlot = null
+			this._clipFxArmed = false
+			this._stopActionMgrBlink()
+				if (this._moveMode) this._cancelMoveMode()
+			if (this._verifyMode || this._verifyScanning) this._cancelVerifyMode()
+		}
+		if (publish) {
+			this._syncControlPanelVars()
+			this.checkFeedbacks('arena_control_slot', 'preset_slot')
+		}
+	}
+
+	async _startClipFxSlot(slotId) {
+		const slot = this.presetSlots[slotId]
+		if (slot?.type !== 'clip' || this._slotVerification(slotId)?.status === 'broken') return
+		await this._sendOSC(this._slotAddress(slot), [{ type: 'i', value: 1 }], slot.machine || 1)
+	}
+
 	async _triggerSlot(slotId) {
 		const slot = this.presetSlots[slotId]
 		if (!slot) { this.log('debug', `Slot ${slotId} is empty`); return }
-		if (slot.type === 'clip') {
-			await this._sendOSC(`/composition/layers/${slot.layer}/clips/${slot.clip}/connect`, [{ type: 'i', value: 1 }], slot.machine || 1)
-		} else if (slot.type === 'column') {
-			await this._sendOSC(`/composition/columns/${slot.column}/connect`, [{ type: 'i', value: 1 }], slot.machine || 1)
-		} else if (slot.type === 'group_column') {
-			await this._sendOSC(`/composition/groups/${slot.group}/columns/${slot.column}/connect`, [{ type: 'i', value: 1 }], slot.machine || 1)
+		if (this._slotVerification(slotId)?.status === 'broken') return
+		const panel = this._clipActionPanel
+		if (panel?.current() && panel.session.slotId === slotId) {
+			panel.close()
+			return
 		}
+		if (panel && clipFxEnabled(slot)) {
+			const opening = panel.open(slotId, 'live')
+			this._setToolsPanel(false)
+			if (slot.clipFx?.autostart) {
+				const session = panel.session
+				void opening.then(() => {
+					if (panel.current(session) && !session.clipChanged && !session.manualStart) return this._startClipFxSlot(slotId)
+				}).catch((err) => this.log('warn', `[clip-fx] Autostart slot ${slotId}: ${err.message}`))
+			}
+			return
+		}
+		const address = this._slotAddress(slot)
+		if (address) await this._sendOSC(address, [{ type: 'i', value: 1 }], slot.machine || 1)
 		// Extra actions captured via the Control Panel's "add_action" tool — fire
 		// alongside the primary trigger so one press calls several OSC commands
 		if (slot.extraActions?.length) {
@@ -2841,7 +3217,7 @@ class ArenaOscInstance extends InstanceBase {
 				description: 'Sends a tap tempo trigger to Arena.',
 				options: [],
 				callback: async () => {
-					send('/composition/tempocontroller/tap', [])
+					send('/composition/tempocontroller/tempotap', [])
 				},
 			},
 
@@ -2933,12 +3309,7 @@ class ArenaOscInstance extends InstanceBase {
 					const maxStep = Number(action.options.max_step ?? 0.06)
 					// Menu-active guard: redirect to the armed panel parameter.
 					// Master uses 0.5× steps for finer control; speed uses 0.7×.
-					if (action.options.menu_active_guard !== false && this._controlPanelActive) {
-						if (this._controlPanelRotaryTarget === 'volume') return this._nudgeAudioVolume(dir, minStep, maxStep)
-						if (this._controlPanelRotaryTarget === 'master') return this._nudgeMasterOpacity(dir, minStep * 0.5, maxStep * 0.5)
-						if (this._controlPanelRotaryTarget === 'speed')  return this._nudgeSpeed(dir, minStep * 0.7, maxStep * 0.7)
-						return // menu open, no redirect target armed — swallow the press
-					}
+					if (action.options.menu_active_guard !== false && this._menuActive()) return
 					await this._nudgeAudioVolume(dir, minStep, maxStep)
 				},
 			},
@@ -2962,12 +3333,7 @@ class ArenaOscInstance extends InstanceBase {
 					const dir = action.options.direction ?? 'up'
 					const minStep = Number(action.options.min_step ?? 0.003)
 					const maxStep = Number(action.options.max_step ?? 0.08)
-					if (action.options.menu_active_guard !== false && this._controlPanelActive) {
-						if (this._controlPanelRotaryTarget === 'volume') return this._nudgeAudioVolume(dir, minStep, maxStep)
-						if (this._controlPanelRotaryTarget === 'master') return this._nudgeMasterOpacity(dir, minStep * 0.5, maxStep * 0.5)
-						if (this._controlPanelRotaryTarget === 'speed')  return this._nudgeSpeed(dir, minStep * 0.7, maxStep * 0.7)
-						return // menu open, no redirect target armed — swallow the press
-					}
+					if (action.options.menu_active_guard !== false && this._menuActive()) return
 					await this._nudgeSpeed(dir, minStep, maxStep)
 				},
 			},
@@ -2991,12 +3357,7 @@ class ArenaOscInstance extends InstanceBase {
 					const dir = action.options.direction ?? 'up'
 					const minStep = Number(action.options.min_step ?? 0.005)
 					const maxStep = Number(action.options.max_step ?? 0.06)
-					if (action.options.menu_active_guard !== false && this._controlPanelActive) {
-						if (this._controlPanelRotaryTarget === 'volume') return this._nudgeAudioVolume(dir, minStep, maxStep)
-						if (this._controlPanelRotaryTarget === 'master') return this._nudgeMasterOpacity(dir, minStep * 0.5, maxStep * 0.5)
-						if (this._controlPanelRotaryTarget === 'speed')  return this._nudgeSpeed(dir, minStep * 0.7, maxStep * 0.7)
-						return // menu open, no redirect target armed — swallow the press
-					}
+					if (action.options.menu_active_guard !== false && this._menuActive()) return
 					await this._nudgeMasterOpacity(dir, minStep, maxStep)
 				},
 			},
@@ -3028,16 +3389,17 @@ class ArenaOscInstance extends InstanceBase {
 					const rangeSize = Math.max(1e-4, rMax - rMin)
 					const step = this._calcVelocityStep(`float_nudge_${path}_${dir}`, minStep, maxStep, rangeSize)
 
-					if (this._floatNudgeValues[path] == null && action.options.query_unknown !== false) {
+					if (!this._floatNudgeValues.has(path) && action.options.query_unknown !== false) {
 						const q = await this._queryFloat(path)
-						if (q !== null) this._floatNudgeValues[path] = q
+						if (q !== null) this._floatNudgeValues.set(path, q)
 					}
-					if (this._floatNudgeValues[path] == null) {
+					const current = this._floatNudgeValues.get(path)
+					if (current == null) {
 						this.log('warn', `[float-nudge] Unknown value for ${path} — Arena has not responded yet`)
 						return
 					}
-					const newVal = Math.max(rMin, Math.min(rMax, this._floatNudgeValues[path] + (dir === 'up' ? step : -step)))
-					this._floatNudgeValues[path] = newVal
+					const newVal = Math.max(rMin, Math.min(rMax, current + (dir === 'up' ? step : -step)))
+					this._floatNudgeValues.set(path, newVal)
 					send(path, [{ type: 'f', value: newVal }])
 				},
 			},
@@ -3046,12 +3408,25 @@ class ArenaOscInstance extends InstanceBase {
 
 			preset_slot_trigger: {
 				name: '[Arena] Preset slot — Trigger / Assign',
-				description: 'Edit/delete mode ON → assign or delete. Slot empty → 3s quick-assign. Slot filled → trigger.',
+				description: 'Performs the slot action, toggles its CLIPFX menu, or assigns and clears the slot in edit modes.',
 				options: [
 					{ type: 'number', label: 'Slot number', id: 'slot', default: 1, min: 1, max: 200 },
 				],
 				callback: async (action) => {
 					const slotId = Number(action.options.slot ?? 1)
+
+					if (this._clipFxArmed) {
+						const slot = this.presetSlots[slotId]
+						if (slot?.type !== 'clip') {
+							this._showAssignmentError(slotId, 'PICK A CLIP')
+							this.checkFeedbacks('preset_slot')
+							this.log('info', '[clip-fx] Pick a preset slot assigned to a clip')
+							return
+						}
+						this._clipFxArmed = false
+						await this._clipActionPanel.open(slotId, 'configure')
+						return
+					}
 
 					// ── Move mode ─────────────────────────────────────────────────────
 					if (this._moveMode) {
@@ -3093,24 +3468,12 @@ class ArenaOscInstance extends InstanceBase {
 						return
 					}
 
-					// ── Verify mode: pressing a broken slot enters remap ──────────────
-					if (this._verifyMode && !this._verifyScanning) {
-						const result = this._verifyResults[slotId]
-						if (result?.status === 'broken') {
-							this._remapSlot = slotId
-							this.checkFeedbacks('preset_slot', 'arena_control_slot')
-							this.log('info', `[verify] Remapping slot ${slotId} (${result.expected}) — select correct clip/column in Arena, then use panel`)
-						}
-						// All other slot presses ignored while in verify mode
-						return
-					}
-
 					// Paint mode (Quick Control Panel): apply the armed color to this
 					// filled slot instead of triggering / assigning it, then exit paint mode
 					if (this._thumbnailMode) {
-						await this._loadSlotThumbnail(slotId, null, true, true)
 						this._thumbnailMode = false
 						this.checkFeedbacks('arena_control_slot')
+						await this._loadSlotThumbnail(slotId, null, true, true)
 						return
 					}
 					if (this._clearAppearanceMode) {
@@ -3148,6 +3511,8 @@ class ArenaOscInstance extends InstanceBase {
 							return
 						}
 						this._addActionReviewSlot = slotId
+						this._actionReviewPage = 0
+						this._actionRemoval = null
 						this._startActionMgrBlink()
 						this.log('info', `[action-mgr] Reviewing slot ${slotId}`)
 						this.checkFeedbacks('arena_control_slot')
@@ -3156,8 +3521,7 @@ class ArenaOscInstance extends InstanceBase {
 
 					// Delete mode: clear slot and exit delete mode
 					if (this.deleteMode) {
-						delete this.presetSlots[slotId]
-						this._savePresetSlots()
+						this._clearPresetSlot(slotId)
 						this.deleteMode = false
 						this._stopDeleteBlink()
 						this.setVariableValues({ arena_delete_mode: '0' })
@@ -3175,6 +3539,23 @@ class ArenaOscInstance extends InstanceBase {
 					// Quick-assign mode: slot was previously pressed (3s window) → assign now
 					if (this._quickAssignSlots.has(slotId)) {
 						await this._assignSlot(slotId)
+						return
+					}
+
+					if (this._slotAssignments.has(slotId)) return
+					const result = this._slotVerification(slotId)
+					if (result?.status === 'broken') {
+						if (this._verifyScanning) return
+						if (!this._verifyMode) {
+							this._verifyMode = true
+							this._verifyResults = { ...this._autoVerifyResults }
+						}
+						this._clipActionPanel.close(false)
+						this._remapSlot = slotId
+						this._remapSelectionAfter = this._selectionSequence
+						this._syncControlPanelVars()
+						this.checkFeedbacks('preset_slot', 'arena_control_slot')
+						this.log('info', `[verify] Remapping slot ${slotId} (${result.expected}) — select the correct clip or column in Arena`)
 						return
 					}
 
@@ -3203,6 +3584,7 @@ class ArenaOscInstance extends InstanceBase {
 					const act = action.options.action ?? 'toggle'
 					this.editMode = act === 'toggle' ? !this.editMode : act === 'on'
 					if (this.editMode) {
+						this._exitClipFx()
 						// Entering edit mode — exit delete mode if active
 						if (this.deleteMode) {
 							this.deleteMode = false
@@ -3231,6 +3613,7 @@ class ArenaOscInstance extends InstanceBase {
 					const act = action.options.action ?? 'toggle'
 					this.deleteMode = act === 'toggle' ? !this.deleteMode : act === 'on'
 					if (this.deleteMode) {
+						this._exitClipFx()
 						// Entering delete mode — exit edit mode if active
 						if (this.editMode) {
 							this.editMode = false
@@ -3257,9 +3640,7 @@ class ArenaOscInstance extends InstanceBase {
 				],
 				callback: async (action) => {
 					const slotId = Number(action.options.slot ?? 1)
-					delete this.presetSlots[slotId]
-					this._savePresetSlots()
-					this.checkFeedbacks('preset_slot', 'preset_slot_edit')
+					this._clearPresetSlot(slotId)
 				},
 			},
 
@@ -3440,11 +3821,17 @@ class ArenaOscInstance extends InstanceBase {
 					// repeated OSC queries inside the hot 100ms interval
 					const loopsPath = `/composition/layers/${watchLayer}/clips/${watchClip}/autopilot/loops`
 					const initialRaw = await this._queryFloat(loopsPath).catch(() => null)
-					const initialLoops = initialRaw != null ? Math.round(initialRaw) : 1
+					// Arena reports a normalized float for the 1–10000 range and accepts an absolute integer.
+					const normalized = Math.min(1, Math.max(0, initialRaw ?? 0))
+					const initialLoops = 1 + Math.round(normalized * (MAX_AUTOPILOT_LOOPS - 1))
 
 					const entry = { lastRemaining: null, bumpedThisCycle: false, loops: initialLoops }
 					entry.timer = setInterval(() => {
-						if (!this.oscState) return
+						if (this.oscState?.getActiveClipColumn(watchLayer) !== watchClip) {
+							entry.lastRemaining = null
+							entry.bumpedThisCycle = false
+							return
+						}
 						const remaining = this.oscState.getLayerRemainingSeconds(watchLayer)
 						if (remaining == null || remaining < 0) return
 
@@ -3454,7 +3841,7 @@ class ArenaOscInstance extends InstanceBase {
 						}
 
 						// Within 1s of end — bump loops once per cycle
-						if (remaining <= 1.0 && remaining > 0 && !entry.bumpedThisCycle) {
+						if (remaining <= 1.0 && remaining > 0 && !entry.bumpedThisCycle && entry.loops < MAX_AUTOPILOT_LOOPS) {
 							entry.bumpedThisCycle = true
 							entry.loops++
 							const next = entry.loops
@@ -3526,7 +3913,7 @@ class ArenaOscInstance extends InstanceBase {
 
 			arena_control_panel_activate: {
 				name: '[Arena] Control Panel — Activate',
-				description: 'Toggles the Quick Control Panel. While inactive, Control Panel slot buttons stay in "bypass". While active, 3 tabs of tools: Tab 1 — Paint / ACT MGR / Edit Mode / Del Mode; Tab 2 — Master / Vol / Speed rotary menus; Tab 3 — Ping / Poll Toggle / OSC Reconnect / Del All. Rotate encoder to switch tabs.',
+				description: 'Opens or closes the Quick Control Panel. Use NEXT or an encoder to page through its tools.',
 				options: [
 					{
 						type: 'dropdown', label: 'Mode', id: 'mode', default: 'toggle',
@@ -3535,45 +3922,70 @@ class ArenaOscInstance extends InstanceBase {
 				],
 				callback: async (action) => {
 					const mode = action.options.mode ?? 'toggle'
-					const next = mode === 'on' ? true : mode === 'off' ? false : !this._controlPanelActive
-					this._controlPanelActive = next
+					const next = mode === 'on' || (mode === 'toggle' && (this._clipActionPanel.current() || !this._controlPanelActive))
+					this._exitClipFx(false)
+					if (this._remapSlot != null) this._cancelVerifyMode()
 					this._controlPanelPage = 0
-					if (!next) {
-						if (this._massDeleteArmTimer) { clearTimeout(this._massDeleteArmTimer); this._massDeleteArmTimer = null }
-						this._paintMode = false
-						this._paintPickerActive = false
-						this._thumbnailMode = false
-						this._clearAppearanceMode = false
-						this._massDeleteArmed = false
-						this._addActionArmed = false
-						this._addActionReviewSlot = null
-						this._stopActionMgrBlink()
-						this._controlPanelRotaryTarget = null
-						if (this._moveMode) this._cancelMoveMode()
-						if (this._verifyMode || this._verifyScanning) this._cancelVerifyMode()
-					}
-					this._syncControlPanelVars()
-					this.checkFeedbacks('arena_control_slot')
+					this._setToolsPanel(next)
 					this.log('info', `[control-panel] ${next ? 'activated' : 'deactivated'}`)
 				},
 			},
 
 			arena_control_slot_press: {
 				name: '[Arena] Control Panel — Slot press',
-				description: 'Bound to one of the Control Panel slot buttons (1..N). Does nothing while the panel is inactive ("bypass"). Slot count is set in Connection settings.',
+				description: 'Use on a panel button or on encoder push. Works while the tools or an advanced clip menu are open.',
 				options: [
-					{ type: 'number', label: 'Slot number', id: 'slot', default: 1, min: 1, max: 8 },
+					{ type: 'number', label: 'Slot number', id: 'slot', default: 1, min: 1, max: MAX_CONTROL_SLOTS },
+					{
+						type: 'dropdown', label: 'Press phase', id: 'phase', default: 'press',
+						choices: [
+							{ id: 'press', label: 'Immediate press (legacy)' },
+							{ id: 'down', label: 'Press with hold support' },
+							{ id: 'release', label: 'Short release' },
+							{ id: 'hold', label: 'Held' },
+						],
+					},
 				],
 				callback: async (action) => {
-					if (!this._controlPanelActive) return // bypass — idle, no action
 					const slot = Number(action.options.slot ?? 1)
 					const count = this._controlSlotCount()
+					if (slot < 1 || slot > count) return
+					const phase = action.options.phase || 'press'
+					if (this._clipActionPanel.current()) {
+						const source = `${action.controlId || ''}:${slot}`
+						return this._clipActionPanel.gesture(phase, source, slot, count)
+					}
+					if (!this._controlPanelActive && this._remapSlot == null) return
+					if (phase === 'hold' && this._addActionReviewSlot != null && slot < count) {
+						const review = this._actionReviewLayout(count)
+						const index = review.start + slot - 2
+						const extra = review.extras[index]
+						if (extra && this._actionRemoval?.extra === extra && this._actionRemoval.source === action.controlId) {
+							this._removeReviewAction(review, index)
+						}
+						return
+					}
+					if (phase === 'release' || phase === 'hold') return
+					if (this._clipFxArmed) {
+						if (slot === count || this._controlToolForSlot(slot)?.id === 'clip_fx') {
+							this._clipFxArmed = false
+							this.checkFeedbacks('arena_control_slot')
+						}
+						return
+					}
 
 					// ── Move conflict resolution ───────────────────────────────────────
 					// Slot 1 = OVERWRITE, Slot 2 = MERGE, Slot 3 / last = CANCEL
 					if (this._moveConflict != null) {
 						const { src, dest } = this._moveConflict
-						if (slot === 1) {
+						if (count === 2 && slot === 2 && !this._moveConflict.second) {
+							this._moveConflict.second = true
+							this.checkFeedbacks('arena_control_slot')
+							return
+						}
+						const overwrite = slot === 1 && !this._moveConflict.second
+						const merge = count === 2 ? slot === 1 && this._moveConflict.second : slot === 2
+						if (overwrite) {
 							// OVERWRITE: replace destination data with source
 							if (!this.presetSlots[src]) { this._cancelMoveMode(); return }
 							this.presetSlots[dest] = this.presetSlots[src]
@@ -3582,22 +3994,24 @@ class ArenaOscInstance extends InstanceBase {
 							this.log('info', `[move] OVERWRITE: slot ${src} → ${dest}`)
 							this._cancelMoveMode()
 							this.checkFeedbacks('preset_slot')
-						} else if (slot === 2) {
+						} else if (merge) {
 							// MERGE: convert source primary action to extra, append to dest
 							const srcSlot = this.presetSlots[src]
 							const destSlot = this.presetSlots[dest]
 							if (!srcSlot || !destSlot) { this._cancelMoveMode(); return }
 							const srcAddress = this._slotAddress(srcSlot)
 							if (srcAddress) {
-								const merged = { address: srcAddress, args: [{ type: 'i', value: 1 }], label: srcSlot.name || `Slot${src}` }
-								destSlot.extraActions = [...(destSlot.extraActions || []), merged, ...(srcSlot.extraActions || [])]
+								const machine = srcSlot.machine || 1
+								const merged = { address: srcAddress, args: [{ type: 'i', value: 1 }], label: srcSlot.name || `Slot${src}`, machine }
+								const sourceExtras = (srcSlot.extraActions || []).map((action) => ({ ...action, machine: action.machine || machine }))
+								destSlot.extraActions = [...(destSlot.extraActions || []), merged, ...sourceExtras]
 							}
 							delete this.presetSlots[src]
 							this._savePresetSlots()
 							this.log('info', `[move] MERGE: slot ${src} merged into ${dest}`)
 							this._cancelMoveMode()
 							this.checkFeedbacks('preset_slot')
-						} else {
+						} else if (slot === count) {
 							// CANCEL: back to source-picking with the same armed state
 							this._moveConflict = null
 							this._moveSourceSlot = null
@@ -3610,24 +4024,33 @@ class ArenaOscInstance extends InstanceBase {
 					// ── Verify remap panel ────────────────────────────────────────────
 					// Slot 1 = SET HERE, Slot 2 = FIX ALL+offset, Slot 3 = SKIP, last = END
 					if (this._remapSlot != null) {
-						if (slot === 1) {
-							const ok = await this._fixSlotToCurrentSelection(this._remapSlot)
-							if (ok) this._remapSlot = null  // stay in remap if nothing was selected
+						const remapSlot = this._remapSlot
+						if (slot === count) {
+							this._cancelVerifyMode()
+						} else if (slot === 1) {
+							const ok = await this._fixSlotToCurrentSelection(remapSlot)
+							if (ok && this._remapSlot === remapSlot) {
+								this._remapSlot = null
+								if (!Object.values(this._verifyResults).some((result) => result.status === 'broken')) this._cancelVerifyMode()
+							}
 							this.checkFeedbacks('preset_slot', 'arena_control_slot')
 						} else if (slot === 2) {
-							const savedId = this._remapSlot
-							const ok = await this._fixSlotToCurrentSelection(savedId)
-							this._remapSlot = null
-							if (ok) await this._applyRemapOffset()
+							const target = this._remapCandidate()
+							const old = this.presetSlots[remapSlot]
+							if (!target || target.type !== old?.type || target.machine !== (old.machine || 1)) return
+							const ok = await this._fixSlotToCurrentSelection(remapSlot)
+							if (ok && this._remapSlot === remapSlot) {
+								this._remapSlot = null
+								await this._applyRemapOffset()
+							}
 							else this.checkFeedbacks('preset_slot', 'arena_control_slot')
 						} else if (slot === 3) {
-							if (this._verifyResults[this._remapSlot]) this._verifyResults[this._remapSlot].status = 'ok'
+							delete this._autoVerifyResults[remapSlot]
+							if (this._verifyResults[remapSlot]) this._verifyResults[remapSlot] = { ...this._verifyResults[remapSlot], status: 'ok' }
 							this._remapSlot = null
 							const stillBroken = Object.values(this._verifyResults).filter(r => r.status === 'broken').length
 							if (stillBroken === 0) this._cancelVerifyMode()
 							else this.checkFeedbacks('preset_slot', 'arena_control_slot')
-						} else {
-							this._cancelVerifyMode()
 						}
 						return
 					}
@@ -3683,58 +4106,48 @@ class ArenaOscInstance extends InstanceBase {
 						return
 					}
 
-					// ── Add-action review mode ─────────────────────────────────────────
-					// slot 1       = primary action (read-only)
-					// slots 2..n-1 = extra actions (extraIdx = slot - 2)
-					// slot count   = EXIT (only exit)
 					if (this._addActionReviewSlot != null) {
-						if (slot === count) {
-							// EXIT — single press returns to normal panel, no auto-rearm
-							this._addActionReviewSlot = null
-							this._stopActionMgrBlink()
-							this.checkFeedbacks('arena_control_slot', 'preset_slot')
-							this.log('info', '[action-mgr] Review exited')
+						const review = this._actionReviewLayout(count)
+						if (slot === count || !review.slot) {
+							this._actionRemoval = null
+							if (review.slot && this._actionReviewPage < review.pages - 1) this._rotateActionReview(1, count)
+							else {
+								this._addActionReviewSlot = null
+								this._stopActionMgrBlink()
+								this.checkFeedbacks('arena_control_slot', 'preset_slot')
+							}
 							return
 						}
-						if (slot > count || slot < 1) return
-						if (slot === 1) return // primary action — read-only, nothing to do
-
-						const reviewedSlot = this.presetSlots[this._addActionReviewSlot]
-						if (!reviewedSlot) { this._addActionReviewSlot = null; this._stopActionMgrBlink(); this.checkFeedbacks('arena_control_slot'); return }
-
-						const extraIdx = slot - 2
-						const maxExtras = count - 2
-
-						const extra = reviewedSlot.extraActions?.[extraIdx]
-						if (extra) {
-							// Filled — delete this extra action
-							const removed = reviewedSlot.extraActions.splice(extraIdx, 1)[0]
-							if (!reviewedSlot.extraActions.length) delete reviewedSlot.extraActions
-							this._savePresetSlots()
-							this.log('info', `[add-action] Slot ${this._addActionReviewSlot}: deleted '${removed.label}'`)
-							this.checkFeedbacks('preset_slot', 'arena_control_slot')
-						} else {
-							// Empty — capture current Arena selection and append
-							if ((reviewedSlot.extraActions?.length ?? 0) >= maxExtras) {
-								this.log('warn', `[add-action] All ${maxExtras} extra-action slots filled; increase Number of control slots to add more`)
+						const index = review.start + slot - 1
+						if (index === 0) return
+						if (index <= review.extras.length) {
+							const extra = review.extras[index - 1]
+							if (this._actionRemoval?.extra === extra && this._actionRemoval.until > Date.now()) {
+								this._removeReviewAction(review, index - 1)
 								return
 							}
-							const captured = this._captureCurrentSelectionAsAction()
+							this._actionRemoval = { extra, source: action.controlId, until: Date.now() + 3000 }
+							this.checkFeedbacks('arena_control_slot')
+							return
+						} else if (index === review.extras.length + 1) {
+							const reviewedSlotId = this._addActionReviewSlot
+							const captured = await this._captureCurrentSelectionAsAction()
+							if (this._addActionReviewSlot !== reviewedSlotId || this.presetSlots[reviewedSlotId] !== review.slot ||
+								(review.slot.extraActions && review.slot.extraActions !== review.extras) || index !== review.extras.length + 1) return
 							if (!captured) {
-								this.log('warn', '[add-action] Nothing selected in Arena — select a clip/column first')
+								this.log('warn', '[add-action] Select a clip or column in Arena before adding an action')
 								return
 							}
-							reviewedSlot.extraActions = reviewedSlot.extraActions || []
-							reviewedSlot.extraActions.push(captured)
-							this._savePresetSlots()
-							this.log('info', `[add-action] Slot ${this._addActionReviewSlot}: added '${captured.label}' (${reviewedSlot.extraActions.length}/${maxExtras})`)
-							this.checkFeedbacks('preset_slot', 'arena_control_slot')
-						}
+							review.extras.push(captured)
+							review.slot.extraActions = review.extras
+						} else return
+						this._savePresetSlots()
+						this.checkFeedbacks('preset_slot', 'arena_control_slot')
 						return
 					}
 
-					if (slot >= count) {
-						const totalPages = ArenaOscInstance.CONTROL_PAGES.length
+					if (slot === count) {
+						const totalPages = this._controlPages().length
 						this._controlPanelPage = (this._controlPanelPage + 1) % totalPages
 						this.checkFeedbacks('arena_control_slot')
 						return
@@ -3746,9 +4159,9 @@ class ArenaOscInstance extends InstanceBase {
 
 			arena_control_slot_rotate: {
 				name: '[Arena] Control Panel — Slot rotate',
-				description: 'Add to rotate_left / rotate_right steps of a physical encoder. Behaviour: during Paint picker — scrolls color wheel; when Vol/Master/Speed is armed — controls that parameter; otherwise — scrolls between the 3 tool tabs. Bypass while panel is inactive.',
+				description: 'Encoder 1 pages through the active menu. Other encoders adjust their assigned parameters.',
 				options: [
-					{ type: 'number', label: 'Slot number (matches the panel button)', id: 'slot', default: 1, min: 1, max: 8 },
+					{ type: 'number', label: 'Slot number (matches the panel button)', id: 'slot', default: 1, min: 1, max: MAX_CONTROL_SLOTS },
 					{
 						type: 'dropdown', label: 'Direction', id: 'direction', default: 'right',
 						choices: [{ id: 'right', label: 'Right (+)' }, { id: 'left', label: 'Left (-)' }],
@@ -3757,15 +4170,22 @@ class ArenaOscInstance extends InstanceBase {
 					{ type: 'number', label: 'Max step (fast)', id: 'max_step', default: 0.02, min: 0.001, max: 0.5 },
 				],
 				callback: async (action) => {
-					if (!this._controlPanelActive) return // bypass
 					const dir = action.options.direction === 'right' ? 'up' : 'down'
 					const slot = Number(action.options.slot ?? 1)
 					const minStep = Number(action.options.min_step ?? 0.003)
 					const maxStep = Number(action.options.max_step ?? 0.02)
+					const count = this._controlSlotCount()
+					const direction = dir === 'up' ? 1 : -1
+					if (slot < 1 || slot > count) return
+					if (this._clipActionPanel.current()) return this._clipActionPanel.rotate(slot, count, direction, minStep, maxStep)
+					if (!this._controlPanelActive || this._clipFxArmed) return
+					if (this._addActionReviewSlot != null) {
+						if (slot === 1) this._rotateActionReview(direction, count)
+						return
+					}
 
-					// Paint picker: any rotation scrolls the color wheel
 					if (this._paintPickerActive) {
-						const count = this._controlSlotCount()
+						if (slot !== 1) return
 						const totalPages = this._paintPickerPageCount(count)
 						this._paintPickerPage = dir === 'up'
 							? (this._paintPickerPage + 1) % totalPages
@@ -3774,14 +4194,15 @@ class ArenaOscInstance extends InstanceBase {
 						return
 					}
 
-					// Armed rotary target: route to the armed parameter (from any slot).
-					// Master uses 0.5× steps for finer control; speed uses 0.7×.
-					if (this._controlPanelRotaryTarget === 'volume') return this._nudgeAudioVolume(dir, minStep, maxStep)
-					if (this._controlPanelRotaryTarget === 'master') return this._nudgeMasterOpacity(dir, minStep * 0.5, maxStep * 0.5)
-					if (this._controlPanelRotaryTarget === 'speed')  return this._nudgeSpeed(dir, minStep * 0.7, maxStep * 0.7)
+					if (this._remapSlot != null || this._moveConflict != null || this._addActionArmed) return
+					const level = LEVEL_TOOLS[this._controlToolForSlot(count === 2 && slot === 2 ? 1 : slot)?.id]
+					if (slot !== 1) {
+						if (level) return this[level.nudge](dir, minStep * level.scale, maxStep * level.scale)
+						return
+					}
 
-					// Default: rotate scrolls between the 3 tabs
-					const totalPages = ArenaOscInstance.CONTROL_PAGES.length
+					// Encoder 1 scrolls through the tools pages.
+					const totalPages = this._controlPages().length
 					this._controlPanelPage = dir === 'up'
 						? (this._controlPanelPage + 1) % totalPages
 						: (this._controlPanelPage - 1 + totalPages) % totalPages
@@ -3803,7 +4224,7 @@ class ArenaOscInstance extends InstanceBase {
 				type: 'advanced',
 				name: '[Arena] Preset slot display',
 				description: 'Shows clip/column name and color. Blinks orange (edit), red (delete), amber (quick-assign). Shows live progress bar when the assigned clip is playing.',
-				affectedProperties: ['text', 'size', 'bgcolor', 'color', 'imageBuffer'],
+				affectedProperties: ['text', 'size', 'bgcolor', 'color', 'alignment', 'imageBuffer'],
 				options: [
 					{ type: 'number', label: 'Slot number', id: 'slot', default: 1, min: 1, max: 200 },
 					{ type: 'colorpicker', label: 'Clip color', id: 'clip_color', default: this._rgb(0, 80, 200) },
@@ -3814,6 +4235,25 @@ class ArenaOscInstance extends InstanceBase {
 				callback: async (feedback) => {
 					const slotId = Number(feedback.options.slot ?? 1)
 					const slot = this.presetSlots[slotId]
+					const error = this._assignmentErrors?.get(slotId)
+					if (error) return { text: error.text, bgcolor: this._rgb(145, 65, 12), color: this._rgb(255, 255, 255), size: '12' }
+					if (this._slotAssignments?.has(slotId)) {
+						const width = feedback.image?.width || 72
+						const height = feedback.image?.height || 72
+						const image = Buffer.alloc(width * height * 4)
+						const radius = Math.max(3, Math.round(Math.min(width, height) * 0.15))
+						for (let i = 0; i < 8; i++) {
+							const x = Math.round(width / 2 + radius * Math.cos(i * Math.PI / 4))
+							const y = Math.round(height / 2 + radius * Math.sin(i * Math.PI / 4))
+							const alpha = 45 + 30 * ((i - this._assignmentFrame + 8) % 8)
+							for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+								if (x + dx < 0 || x + dx >= width || y + dy < 0 || y + dy >= height) continue
+								image.fill(255, ((y + dy) * width + x + dx) * 4, ((y + dy) * width + x + dx) * 4 + 4)
+								image[((y + dy) * width + x + dx) * 4] = alpha
+							}
+						}
+						return { text: '', bgcolor: this._rgb(35, 40, 50), imageBuffer: image.toString('base64'), imageBufferEncoding: { pixelFormat: 'ARGB' } }
+					}
 
 					// ── Move mode ─────────────────────────────────────────────────────
 					if (this._moveMode) {
@@ -3847,8 +4287,8 @@ class ArenaOscInstance extends InstanceBase {
 					}
 
 					// ── Verify mode: broken = red blink, remap target = amber pulse ──
-					if (this._verifyMode || this._verifyScanning) {
-						const result = this._verifyResults[slotId]
+					if (this._verifyMode || this._verifyScanning || this._autoVerifyResults?.[slotId]) {
+						const result = this._slotVerification(slotId)
 
 						if (this._remapSlot === slotId) {
 							const bg = this._verifyBlinkState ? this._rgb(200, 130, 0) : this._rgb(65, 40, 0)
@@ -3857,10 +4297,6 @@ class ArenaOscInstance extends InstanceBase {
 						if (result?.status === 'broken') {
 							const bg = this._verifyBlinkState ? this._rgb(210, 0, 0) : this._rgb(60, 0, 0)
 							return { text: slot?.name || String(slotId), bgcolor: bg, color: this._rgb(255, 255, 255), size: '12' }
-						}
-						if (this._verifyScanning && !result) {
-							// Scanning: not yet checked — dim grey
-							return { text: slot ? (slot.name || String(slotId)) : String(slotId), bgcolor: this._rgb(30, 30, 30), color: this._rgb(80, 80, 80), size: '12' }
 						}
 						// 'ok' result or scan complete: fall through to normal display
 					}
@@ -3912,14 +4348,15 @@ class ArenaOscInstance extends InstanceBase {
 						: (feedback.options.group_column_color ?? this._rgb(150, 80, 0)))
 					const label = slot.name || (slot.type === 'clip' ? `L${slot.layer}C${slot.clip}`
 						: slot.type === 'column' ? `Col${slot.column}` : `G${slot.group}C${slot.column}`)
+					if (clipFxEnabled(slot)) {
+						return this._fxSlotFeedback(slot, label, slotId, feedback.image)
+					}
 					const displayLabel = label
 					const thumbnailKey = this._thumbnailKey(slot)
 					const thumbnail = this._thumbnailBuffers.get(thumbnailKey)
 					if (this._thumbnailsEnabled() && thumbnail && !slot.thumbnailHidden) {
 						const w = feedback.image?.width || 72, h = feedback.image?.height || 72
-						this._thumbnailBlack ||= new Map()
-						if (!this._thumbnailBlack.has(thumbnailKey)) this._thumbnailBlack.set(thumbnailKey, this._isBlackThumbnail(thumbnail))
-						if (this._thumbnailBlack.get(thumbnailKey)) {
+						if (thumbnail.black) {
 							return {
 								text: displayLabel,
 								bgcolor: this._rgb(0, 0, 0), color: this._rgb(255, 255, 255), size: '12', alignment: 'center:center',
@@ -4117,6 +4554,7 @@ class ArenaOscInstance extends InstanceBase {
 					{ id: 'warnMs', type: 'textinput', label: 'Warning under (ms)', default: '150' },
 				],
 				callback: (feedback) => {
+					if (this._pingFailure) return { text: this._pingFailure, bgcolor: this._rgb(150, 40, 0), color: this._rgb(255, 255, 255) }
 					const rtt = this._pingHistory.length ? this._pingHistory[this._pingHistory.length - 1] : null
 					if (rtt === null) return { bgcolor: this._rgb(80, 80, 80), text: 'PING\n—' }
 					const good = parseFloat(feedback.options.goodMs) || 50
@@ -4129,15 +4567,23 @@ class ArenaOscInstance extends InstanceBase {
 			arena_control_slot: {
 				type: 'advanced',
 				name: '[Arena] Control Panel — Slot display',
-				description: 'While the Quick Control Panel is inactive, this returns no override (stays in "bypass" — free to show anything else). While active, shows the current tool page, or — during Paint — a color-wheel swatch.',
-				affectedProperties: ['text', 'bgcolor', 'color'],
+				description: 'Displays the current panel tools or advanced clip parameters when their menu is open.',
+				affectedProperties: ['text', 'bgcolor', 'color', 'imageBuffer'],
 				options: [
-					{ type: 'number', label: 'Slot number', id: 'slot', default: 1, min: 1, max: 8 },
+					{ type: 'number', label: 'Slot number', id: 'slot', default: 1, min: 1, max: MAX_CONTROL_SLOTS },
 				],
 				callback: (feedback) => {
-					if (!this._controlPanelActive) return {} // bypass — no override, idle
 					const slot = Number(feedback.options.slot ?? 1)
 					const count = this._controlSlotCount()
+					if (slot < 1 || slot > count) return {}
+					if (this._clipActionPanel.current()) return this._clipActionPanel.display(slot, count)
+					if (!this._controlPanelActive && this._remapSlot == null) return {}
+					if (this._clipFxArmed && slot === count) {
+						return { text: 'CANCEL', bgcolor: this._rgb(65, 36, 82), color: this._rgb(255, 255, 255) }
+					}
+					if (this._clipFxArmed && this._controlToolForSlot(slot)?.id !== 'clip_fx') {
+						return { text: '', bgcolor: this._rgb(25, 25, 25) }
+					}
 
 					// Color picker sub-mode
 					if (this._paintPickerActive) {
@@ -4154,87 +4600,62 @@ class ArenaOscInstance extends InstanceBase {
 						return { text: '', bgcolor: this._rgb(r, g, b) }
 					}
 
-					// Add-action review mode feedback:
-					// slot 1       = primary (blue, read-only)
-					// slots 2..n-1 = extra actions (extraIdx = slot - 2)
-					// slot count   = EXIT
 					if (this._addActionReviewSlot != null) {
-						const reviewedSlot = this.presetSlots[this._addActionReviewSlot]
-
-						// Last slot = EXIT
+						const review = this._actionReviewLayout(count)
 						if (slot === count) {
-							return { text: '← EXIT', bgcolor: this._rgb(60, 0, 70), color: this._rgb(255, 180, 255) }
+							const text = this._actionReviewPage < review.pages - 1 ? `${this._actionReviewPage + 1}/${review.pages}\nNEXT` : '← EXIT'
+							return { text, bgcolor: this._rgb(60, 0, 70), color: this._rgb(255, 180, 255) }
 						}
-						if (slot > count) {
-							return { text: 'NEXT\n▶', bgcolor: this._rgb(40, 40, 40), color: this._rgb(255, 255, 255) }
+						const index = review.start + slot - 1
+						if (!review.slot) return {}
+						if (index === 0) return {
+							text: review.slot.name || 'PRIMARY',
+							bgcolor: this._rgb(0, 50, 110), color: this._rgb(180, 220, 255),
 						}
-
-						// Slot 1: primary action (read-only)
-						if (slot === 1) {
-							if (!reviewedSlot) return { text: '—', bgcolor: this._rgb(30, 30, 30), color: this._rgb(100, 100, 100) }
-							const typeTag = reviewedSlot.type === 'clip' ? `L${reviewedSlot.layer}/C${reviewedSlot.clip}`
-								: reviewedSlot.type === 'column' ? `Col${reviewedSlot.column}`
-								: `G${reviewedSlot.group}/C${reviewedSlot.column}`
-							return { text: `${typeTag}\n${reviewedSlot.name || '?'}`, bgcolor: this._rgb(0, 50, 110), color: this._rgb(180, 220, 255) }
+						const extra = review.extras[index - 1]
+						if (extra && this._actionRemoval?.extra === extra && this._actionRemoval.until > Date.now()) {
+							return { text: 'REMOVE?', bgcolor: this._rgb(165, 55, 24), color: this._rgb(255, 255, 255) }
 						}
-
-						// Extra action slots (2..count-1)
-						const extraIdx = slot - 2
-						const extra = reviewedSlot?.extraActions?.[extraIdx]
-						if (extra) {
-							const addrShort = extra.address.split('/').slice(-2).join('/')
-							return { text: `${extra.label}\n${addrShort}`, bgcolor: this._rgb(130, 40, 0), color: this._rgb(255, 220, 180) }
-						}
-						return { text: `+${extraIdx + 1}\nADD`, bgcolor: this._rgb(0, 65, 25), color: this._rgb(140, 255, 140) }
+						if (extra) return { text: `${extra.label}\n${this._extraActionThumbnailLabel(extra)}`, bgcolor: this._rgb(130, 40, 0), color: this._rgb(255, 220, 180) }
+						if (index === review.extras.length + 1) return { text: '+ ADD', bgcolor: this._rgb(0, 65, 25), color: this._rgb(140, 255, 140) }
+						return { text: '', bgcolor: this._rgb(25, 25, 25) }
 					}
 
 					// ── Move mode conflict resolution ─────────────────────────────────────
 					// Slot 1 = OVERWRITE, Slot 2 = MERGE, Slot 3+ or last = CANCEL
 					if (this._moveConflict != null) {
-						const { src, dest } = this._moveConflict
-						const srcSlot  = this.presetSlots[src]
-						const destSlot = this.presetSlots[dest]
-						if (slot === 1) return { text: `OVER\nWRITE\n↓${dest}`, bgcolor: this._rgb(160, 40, 0), color: this._rgb(255, 220, 180) }
-						if (slot === 2) return { text: `MERGE\n→${dest}`, bgcolor: this._rgb(0, 60, 140), color: this._rgb(180, 220, 255) }
+						const { dest } = this._moveConflict
+						if (count === 2 && slot === 2 && !this._moveConflict.second) return { text: 'MORE\n→', bgcolor: this._rgb(50, 50, 50), color: this._rgb(255, 255, 255) }
+						if (slot === 1 && !this._moveConflict.second) return { text: `OVER\nWRITE\n↓${dest}`, bgcolor: this._rgb(160, 40, 0), color: this._rgb(255, 220, 180) }
+						if (count === 2 ? slot === 1 : slot === 2) return { text: `MERGE\n→${dest}`, bgcolor: this._rgb(0, 60, 140), color: this._rgb(180, 220, 255) }
 						if (slot >= count) return { text: 'CANCEL\n✕', bgcolor: this._rgb(50, 50, 50), color: this._rgb(200, 200, 200) }
-						if (slot === 3) return { text: srcSlot?.name  ? `FROM\n${srcSlot.name}`  : `FROM\n#${src}`,  bgcolor: this._rgb(0, 80, 120), color: this._rgb(180, 240, 255) }
-						if (slot === 4) return { text: destSlot?.name ? `INTO\n${destSlot.name}` : `INTO\n#${dest}`, bgcolor: this._rgb(80, 50, 0),  color: this._rgb(255, 220, 130) }
-						return { text: '—', bgcolor: this._rgb(20, 20, 20), color: this._rgb(60, 60, 60) }
+						return { text: '', bgcolor: this._rgb(20, 20, 20) }
 					}
 
 					// ── Verify remap panel ────────────────────────────────────────────────
 					// Slot 1 = SET HERE, Slot 2 = FIX ALL+offset, Slot 3 = SKIP, last = END
 					if (this._remapSlot != null) {
 						const rSlot = this.presetSlots[this._remapSlot]
-						// Build live offset label from current Arena selection
-						let offsetLabel = ''
-						if (rSlot && this.arenaLastSelectType) {
-							if (rSlot.type === 'clip' && this.arenaLastSelectType === 'clip' && this.arenaSelectedClip.layer != null) {
-								const dL = this.arenaSelectedClip.layer - rSlot.layer
-								const dC = this.arenaSelectedClip.clip - rSlot.clip
-								offsetLabel = (dL !== 0 ? `L${dL >= 0 ? '+' : ''}${dL}` : '') + (dC !== 0 ? ` C${dC >= 0 ? '+' : ''}${dC}` : '')
-							} else if (rSlot.type === 'column' && this.arenaLastSelectType === 'column' && this.arenaSelectedColumn.column != null) {
-								const dC = this.arenaSelectedColumn.column - rSlot.column
-								offsetLabel = dC !== 0 ? `${dC >= 0 ? '+' : ''}${dC} col` : '=0'
-							} else if (rSlot.type === 'group_column' && this.arenaLastSelectType === 'group_column' && this.arenaSelectedGroupColumn.group != null) {
-								const dC = this.arenaSelectedGroupColumn.column - rSlot.column
-								offsetLabel = dC !== 0 ? `${dC >= 0 ? '+' : ''}${dC} col` : '=0'
-							}
-						}
-						const hasOffset = offsetLabel.trim() !== '' && offsetLabel !== '=0'
+						const candidate = this._remapCandidate()
+						const ready = Boolean(candidate)
+						let position = ''
+						if (candidate?.type === 'clip') position = `L${candidate.layer} C${candidate.clip}`
+						if (candidate?.type === 'column') position = `COL ${candidate.column}`
+						if (candidate?.type === 'group_column') position = `G${candidate.group} C${candidate.column}`
+						const bulk = ready && candidate.type === rSlot?.type && candidate.machine === (rSlot.machine || 1)
 						const brokenCount = Object.values(this._verifyResults).filter(r => r.status === 'broken').length
-						if (slot === 1) return { text: 'SET\nHERE', bgcolor: this.arenaLastSelectType ? this._rgb(0, 140, 50) : this._rgb(40, 70, 40), color: this._rgb(255, 255, 255) }
-						if (slot === 2) return { text: hasOffset ? `FIX ALL\n${offsetLabel.trim()}` : 'FIX ALL\n(select)', bgcolor: hasOffset ? this._rgb(0, 70, 180) : this._rgb(40, 40, 70), color: this._rgb(255, 255, 255) }
+						if (slot === count) return { text: 'EXIT REPAIR', bgcolor: this._rgb(50, 50, 50), color: this._rgb(200, 200, 200) }
+						if (slot === 1) return { text: ready ? `ASSIGN\n${position}` : 'PICK IN\nARENA', bgcolor: ready ? this._rgb(0, 140, 50) : this._rgb(50, 50, 50), color: this._rgb(255, 255, 255) }
+						if (slot === 2) return { text: bulk ? `FIX ALL\n${position}` : '', bgcolor: bulk ? this._rgb(0, 70, 180) : this._rgb(40, 40, 40), color: this._rgb(255, 255, 255) }
 						if (slot === 3) return { text: 'SKIP', bgcolor: this._rgb(60, 60, 60), color: this._rgb(200, 200, 200) }
-						if (slot >= count) return { text: 'END\nVERIFY', bgcolor: this._rgb(50, 50, 50), color: this._rgb(200, 200, 200) }
 						if (slot === 4) return { text: `⚠ ${brokenCount}\nBROKEN`, bgcolor: this._rgb(80, 30, 0), color: this._rgb(255, 200, 100) }
 						return { text: '—', bgcolor: this._rgb(20, 20, 20), color: this._rgb(60, 60, 60) }
 					}
 
-					if (slot >= count) {
-						const tab = (this._controlPanelPage % ArenaOscInstance.CONTROL_PAGES.length) + 1
-						const total = ArenaOscInstance.CONTROL_PAGES.length
-						return { text: `${tab}/${total}\n▶`, bgcolor: this._rgb(40, 40, 40), color: this._rgb(200, 200, 200) }
+					if (slot === count) {
+						const tab = (this._controlPanelPage % this._controlPages().length) + 1
+						const total = this._controlPages().length
+						return { text: `${tab}/${total}\nNEXT →`, bgcolor: this._rgb(40, 40, 40), color: this._rgb(200, 200, 200) }
 					}
 					const tool = this._controlToolForSlot(slot)
 					if (!tool) return { text: '—', bgcolor: this._rgb(20, 20, 20), color: this._rgb(90, 90, 90) }
@@ -4248,6 +4669,8 @@ class ArenaOscInstance extends InstanceBase {
 							const broken = Object.values(this._verifyResults).filter(r => r.status === 'broken').length
 							return { text: `VERIFY\n⚠ ${broken}`, bgcolor: this._rgb(150, 50, 0), color: this._rgb(255, 200, 150) }
 						}
+						const automatic = Object.keys(this._autoVerifyResults).length
+						if (automatic) return { text: `VERIFY\n⚠ ${automatic}`, bgcolor: this._rgb(150, 50, 0), color: this._rgb(255, 200, 150) }
 						return { text: tool.label, bgcolor: this._rgb(30, 60, 30), color: this._rgb(180, 255, 180) }
 					}
 					if (tool.id === 'auto_verify') {
@@ -4319,7 +4742,15 @@ class ArenaOscInstance extends InstanceBase {
 							color: this._rgb(255, 255, 255),
 						}
 					}
+					if (tool.id === 'clip_fx') {
+						return {
+							text: this._clipFxArmed ? 'CLIPFX\nPICK CLIP' : tool.label,
+							bgcolor: this._clipFxArmed ? this._rgb(107, 48, 172) : this._rgb(54, 25, 100),
+							color: this._rgb(255, 255, 255),
+						}
+					}
 					if (tool.id === 'ping') {
+						if (this._pingFailure) return { text: this._pingFailure, bgcolor: this._rgb(150, 40, 0), color: this._rgb(255, 255, 255) }
 						const rtt = this._pingHistory.length ? this._pingHistory[this._pingHistory.length - 1] : null
 						if (rtt != null) {
 							const bgcolor = rtt <= 50 ? this._rgb(0, 130, 0) : rtt <= 150 ? this._rgb(170, 120, 0) : this._rgb(160, 0, 0)
@@ -4327,16 +4758,15 @@ class ArenaOscInstance extends InstanceBase {
 						}
 						return { text: tool.label, bgcolor: this._rgb(60, 60, 60), color: this._rgb(255, 255, 255) }
 					}
-					if (tool.id === 'volume' || tool.id === 'master' || tool.id === 'speed_ctrl') {
-						const armed = this._controlPanelRotaryTarget === (tool.id === 'speed_ctrl' ? 'speed' : tool.id)
+					if (LEVEL_TOOLS[tool.id]) {
 						const level = tool.id === 'volume' ? this.arenaAudioVolume
 							: tool.id === 'master' ? this.arenaMasterOpacity
 							: this.arenaSpeed
-						const pct = level != null ? `${Math.round(level * 100)}%` : '—'
+						const pct = level != null ? `${Math.round(level * 100 / LEVEL_TOOLS[tool.id].reset)}%` : '—'
 						const title = tool.id === 'volume' ? 'VOL' : tool.id === 'master' ? 'MASTER' : 'SPEED'
 						return {
 							text: `${title}\n${pct}`,
-							bgcolor: armed ? this._rgb(0, 130, 90) : this._rgb(60, 60, 60),
+							bgcolor: this._rgb(20, 85, 100),
 							color: this._rgb(255, 255, 255),
 						}
 					}
@@ -4742,8 +5172,8 @@ class ArenaOscInstance extends InstanceBase {
 			'arena_edit_mode': { name: 'Arena — edit mode active (1 | 0)' },
 			'arena_delete_mode': { name: 'Arena — delete mode active (1 | 0)' },
 			// Quick Control Panel
-			'arena_control_panel_active': { name: 'Quick Control Panel open (1 | 0)' },
-			'arena_rotary_target': { name: 'Rotary redirect target while panel open (volume | master | empty)' },
+			'arena_control_panel_active': { name: 'TOOLS or FX menu open (1 | 0)' },
+			'arena_rotary_target': { name: 'Legacy rotary target (empty with page controls)' },
 			// User variables (Tab 4 panel toggles)
 			'user_var_1': { name: 'User variable 1 (1 | 0)' },
 			'user_var_2': { name: 'User variable 2 (1 | 0)' },
@@ -4756,6 +5186,8 @@ class ArenaOscInstance extends InstanceBase {
 			'arena_progress_polling': { name: 'Real-time progress polling active (1 | 0)' },
 			'arena_ping_ms': { name: 'Last OSC round-trip time (ms)' },
 			'arena_ping_jitter_ms': { name: 'OSC round-trip jitter (ms, stddev of last 10)' },
+			'arena_osc_status_1': { name: 'Arena 1 UDP status' },
+			'arena_osc_status_2': { name: 'Arena 2 UDP status' },
 			// Arena — autopilot (last set via arena_autopilot_set)
 			'arena_autopilot_last_layer':    { name: 'Autopilot — last set layer' },
 			'arena_autopilot_last_clip':     { name: 'Autopilot — last set clip' },
@@ -4775,7 +5207,7 @@ class ArenaOscInstance extends InstanceBase {
 			arena_last_select_type: this.arenaLastSelectType ?? '',
 			arena_edit_mode: '0',
 			arena_delete_mode: '0',
-			arena_control_panel_active: '0',
+			arena_control_panel_active: this._menuActive() ? '1' : '0',
 			arena_rotary_target: '',
 			arena_bpm: this.arenaBpm !== null ? String(this.arenaBpm) : '',
 			arena_master_opacity: this.arenaMasterOpacity !== null ? String(this.arenaMasterOpacity) : '',
@@ -5086,7 +5518,7 @@ class ArenaOscInstance extends InstanceBase {
 		}
 
 		try {
-			const controlSlotCount = Math.max(2, Math.min(8, parseInt(this.config.control_slot_count ?? 4) || 4))
+			const controlSlotCount = this._controlSlotCount()
 			for (let s = 1; s <= controlSlotCount; s++) {
 				presets[`control_slot_${s}`] = {
 					type: 'simple',
@@ -5094,7 +5526,16 @@ class ArenaOscInstance extends InstanceBase {
 					name: `Control Panel — Slot ${s}`,
 					style: { text: String(s), size: '18', bgcolor: this._rgb(30, 30, 30), color: this._rgb(200, 200, 200) },
 					feedbacks: [{ feedbackId: 'arena_control_slot', options: { slot: s } }],
-					steps: [{ down: [{ actionId: 'arena_control_slot_press', options: { slot: s } }], up: [] }],
+					steps: [{
+						down: [{ actionId: 'arena_control_slot_press', options: { slot: s, phase: 'down' } }],
+						up: [{ actionId: 'arena_control_slot_press', options: { slot: s, phase: 'release' } }],
+						[CLIP_FX_HOLD_MS]: {
+							options: { runWhileHeld: true },
+							actions: [{ actionId: 'arena_control_slot_press', options: { slot: s, phase: 'hold' } }],
+						},
+						rotate_left: [{ actionId: 'arena_control_slot_rotate', options: { slot: s, direction: 'left', min_step: 0.003, max_step: 0.02 } }],
+						rotate_right: [{ actionId: 'arena_control_slot_rotate', options: { slot: s, direction: 'right', min_step: 0.003, max_step: 0.02 } }],
+					}],
 				}
 			}
 		} catch (e) {
@@ -5172,4 +5613,10 @@ class ArenaOscInstance extends InstanceBase {
 }
 
 module.exports = ArenaOscInstance
-module.exports.UpgradeScripts = []
+module.exports.UpgradeScripts = [(_context, { actions }) => ({
+	updatedConfig: null,
+	updatedFeedbacks: [],
+	updatedActions: actions
+		.filter((action) => action.actionId === 'arena_control_slot_press' && action.options.phase == null)
+		.map((action) => ({ ...action, options: { ...action.options, phase: { value: 'press', isExpression: false } } })),
+})]
